@@ -8,20 +8,28 @@ public sealed record DownloadProgress(double Percent, string Speed, string Eta, 
 
 public sealed record DownloadResult(string VideoFile, string? AudioFile);
 
-/// <summary>One video in a playlist/channel listing (from yt-dlp --flat-playlist, so no per-video request).</summary>
+/// <summary>
+/// One video in a playlist/channel listing (from yt-dlp --flat-playlist, so no per-video request).
+/// <see cref="Id"/> is the library key, or "" when the site's listing doesn't give ids; <see cref="Title"/> may be ""
+/// when the listing doesn't give titles either.
+/// </summary>
 public sealed record PlaylistItem(int Index, string Id, string Title, string Url, double? Duration, string? Channel, bool Unavailable);
 
 public sealed record PlaylistInfo(string Title, string? Channel, string SourceUrl, List<PlaylistItem> Items);
 
+/// <summary>What a link is: one video (<see cref="Video"/>, plus whether it also belongs to a playlist) or a list.</summary>
+public sealed record ProbeResult(VideoMetadata? Video, string? RawJson, PlaylistInfo? Playlist, bool InPlaylist);
+
 /// <summary>
 /// Thin wrapper around the yt-dlp command-line tool (https://github.com/yt-dlp/yt-dlp).
-/// yt-dlp does the hard part (YouTube signature/throttling changes etc.) and is updated frequently,
-/// which makes it far more reliable than re-implementing YouTube's protocol in C#.
+/// yt-dlp does the hard part (each site's formats, signatures and frequent changes) and is updated often,
+/// which makes it far more reliable than re-implementing any site's protocol in C#. ReelKeep has no per-site code:
+/// anything yt-dlp supports works.
 ///
 /// - yt-dlp.exe is looked up in the app's tools folder, then PATH, and downloaded on first run if missing.
 /// - ffmpeg is optional. With it, video+audio are merged into one .mp4. Without it, the best video-only
 ///   and audio-only streams are saved separately and VLC plays them together (audio as an "input slave").
-/// - YouTube requires a JavaScript runtime for full format access; deno is used automatically if present,
+/// - Some sites need a JavaScript runtime for full format access; deno is used automatically if present,
 ///   otherwise Node.js is enabled via --js-runtimes.
 /// </summary>
 public sealed class YtDlpService
@@ -43,8 +51,7 @@ public sealed class YtDlpService
     {
         Directory.CreateDirectory(ToolsDir);
 
-        YtDlpPath = FirstExisting(Path.Combine(ToolsDir, "yt-dlp.exe"), Path.Combine(AppContext.BaseDirectory, "yt-dlp.exe"),
-                        Path.Combine(AppSettings.LegacyToolsDir, "yt-dlp.exe"))
+        YtDlpPath = FirstExisting(Path.Combine(ToolsDir, "yt-dlp.exe"), Path.Combine(AppContext.BaseDirectory, "yt-dlp.exe"))
                     ?? FindOnPath("yt-dlp.exe");
         if (YtDlpPath == null)
         {
@@ -59,8 +66,7 @@ public sealed class YtDlpService
             YtDlpPath = target;
         }
 
-        FfmpegPath = FirstExisting(Path.Combine(ToolsDir, "ffmpeg.exe"), Path.Combine(AppContext.BaseDirectory, "ffmpeg.exe"),
-                         Path.Combine(AppSettings.LegacyToolsDir, "ffmpeg.exe"))
+        FfmpegPath = FirstExisting(Path.Combine(ToolsDir, "ffmpeg.exe"), Path.Combine(AppContext.BaseDirectory, "ffmpeg.exe"))
                      ?? FindOnPath("ffmpeg.exe");
 
         // deno is yt-dlp's default JS runtime; fall back to node if that's what is installed.
@@ -73,7 +79,7 @@ public sealed class YtDlpService
         status.Report("Ready");
     }
 
-    /// <summary>Update yt-dlp itself (do this when YouTube changes break downloads).</summary>
+    /// <summary>Update yt-dlp itself (do this when a site change breaks downloads).</summary>
     public async Task<string> UpdateAsync(CancellationToken ct = default)
     {
         var (_, o, e) = await RunAsync(new[] { "-U" }, null, ct);
@@ -82,51 +88,130 @@ public sealed class YtDlpService
         return (o + e).Trim();
     }
 
-    /// <summary>Fetch full metadata without downloading. Returns the parsed object and the raw JSON.</summary>
-    public async Task<(VideoMetadata Meta, string RawJson)> GetMetadataAsync(string url, CancellationToken ct = default)
+    /// <summary>
+    /// What a link is, in one yt-dlp call that works the same for every site: a single video (with its full
+    /// metadata), a playlist / channel / user page (listed flat, so it's quick), or a video that also belongs to
+    /// a playlist. The last is spotted from yt-dlp's own message "Downloading just the video … because of
+    /// --no-playlist", which every extractor that understands playlist links prints.
+    /// </summary>
+    public async Task<ProbeResult> ProbeAsync(string url, CancellationToken ct = default)
     {
-        var args = CommonArgs().Concat(new[] { "-J", "--no-playlist", "--skip-download", url });
+        // --no-quiet: yt-dlp's progress messages are printed too (before the JSON, which is the last line)
+        var args = CommonArgs().Concat(new[] { "-J", "--no-playlist", "--flat-playlist", "--skip-download", "--no-quiet", url });
         var (code, stdout, stderr) = await RunAsync(args, null, ct);
-        if (code != 0 || string.IsNullOrWhiteSpace(stdout))
-            throw new InvalidOperationException("yt-dlp could not read this video:\n" + LastErrors(stderr));
-        return (VideoMetadata.FromYtDlpJson(stdout), stdout);
+        var json = stdout.Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.StartsWith('{'));
+        if (code != 0 || json == null)
+            throw new InvalidOperationException("yt-dlp could not read this link:\n" + LastErrors(stderr));
+
+        string? type;
+        using (var doc = System.Text.Json.JsonDocument.Parse(json))
+            type = doc.RootElement.TryGetProperty("_type", out var t) && t.ValueKind == System.Text.Json.JsonValueKind.String ? t.GetString() : null;
+        if (type is "playlist" or "multi_video")
+            return new ProbeResult(null, null, await ParsePlaylistAsync(json, url, 0, ct), false);
+
+        var inList = stdout.Contains("because of --no-playlist", StringComparison.OrdinalIgnoreCase);
+        return new ProbeResult(VideoMetadata.FromYtDlpJson(json), json, null, inList);
     }
 
     /// <summary>
-    /// List the videos in a playlist (or channel) without downloading anything. Uses --flat-playlist,
-    /// so a 500-video playlist is one quick request instead of 500.
+    /// List the videos in a playlist (or channel / user page) without downloading anything. Uses --flat-playlist,
+    /// so a 500-video playlist is one quick request instead of 500. A video link that belongs to a playlist lists
+    /// that playlist. Some sites leave titles out of a flat listing - see <see cref="LookupTitlesAsync"/>.
     /// </summary>
     public async Task<PlaylistInfo> GetPlaylistAsync(string url, CancellationToken ct = default)
     {
-        var args = CommonArgs().Concat(new[] { "--flat-playlist", "--yes-playlist", "-J", url });
-        var (code, stdout, stderr) = await RunAsync(args, null, ct);
+        var (code, stdout, stderr) = await RunAsync(CommonArgs().Concat(new[] { "--flat-playlist", "--yes-playlist", "-J", url }), null, ct);
         if (code != 0 || string.IsNullOrWhiteSpace(stdout))
             throw new InvalidOperationException("yt-dlp could not read this playlist:\n" + LastErrors(stderr));
+        return await ParsePlaylistAsync(stdout, url, 0, ct);
+    }
 
-        using var doc = System.Text.Json.JsonDocument.Parse(stdout);
+    /// <summary>Extractor names of entries that are lists themselves (a channel's tabs, a user's playlists...).</summary>
+    private static readonly Regex ListLikeExtractor = new("(Tab|Playlist|List|Album|Channel|User|Group|Collection|Showcase|Feed|Search)$", RegexOptions.IgnoreCase);
+
+    private async Task<PlaylistInfo> ParsePlaylistAsync(string json, string url, int depth, CancellationToken ct)
+    {
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
         var r = doc.RootElement;
         string? Str(System.Text.Json.JsonElement e, string n) =>
-            e.TryGetProperty(n, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() : null;
+            e.TryGetProperty(n, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String && v.GetString() is { Length: > 0 } s ? s : null;
+        static bool IsHttp(string? u) => u != null && (u.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || u.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
 
+        if (Str(r, "_type") is not ("playlist" or "multi_video"))
+            throw new InvalidOperationException("That link is a single video, not a playlist.");
+
+        var listExtractor = Str(r, "extractor_key");
         var items = new List<PlaylistItem>();
+        var nestedLists = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (r.TryGetProperty("entries", out var entries) && entries.ValueKind == System.Text.Json.JsonValueKind.Array)
         {
             foreach (var e in entries.EnumerateArray())
             {
-                var id = Str(e, "id");
-                // Channel URLs list tabs ("Videos", "Shorts") as nested playlists - only keep real videos
-                if (id is not { Length: 11 } || Str(e, "_type") is "playlist") continue;
-                var title = Str(e, "title") ?? id;
+                var entryUrl = Links.Clean(Str(e, "url"));
+                var videoUrl = IsHttp(entryUrl) ? entryUrl : Links.Clean(Str(e, "webpage_url")) is { } w && IsHttp(w) ? w : null;
+                var ie = Str(e, "ie_key") ?? listExtractor;
+                // Channel / user pages can list their tabs or playlists rather than videos
+                if (Str(e, "_type") is "playlist" || (Str(e, "ie_key") is { } k && ListLikeExtractor.IsMatch(k)))
+                {
+                    if (videoUrl != null) nestedLists.Add(videoUrl);
+                    continue;
+                }
+                if (videoUrl == null || !seen.Add(videoUrl)) continue;
+
+                var rawId = Str(e, "id");
+                var title = Links.Clean(Str(e, "title"));
                 var availability = Str(e, "availability");
                 var unavailable = title is "[Private video]" or "[Deleted video]" ||
                                   availability is "private" or "needs_auth" or "subscriber_only" or "premium_only";
                 double? dur = e.TryGetProperty("duration", out var d) && d.ValueKind == System.Text.Json.JsonValueKind.Number ? d.GetDouble() : null;
-                var videoUrl = Str(e, "url") is { } u && u.StartsWith("http") ? u : $"https://www.youtube.com/watch?v={id}";
-                items.Add(new PlaylistItem(items.Count + 1, id, title, videoUrl, dur, Str(e, "channel") ?? Str(e, "uploader"), unavailable));
+                items.Add(new PlaylistItem(items.Count + 1, rawId == null ? "" : Links.LibraryKey(ie, rawId), title ?? "", videoUrl, dur,
+                    Links.Clean(Str(e, "channel") ?? Str(e, "uploader")), unavailable));
+            }
+        }
+
+        var listTitle = Links.Clean(Str(r, "title"));
+        var listChannel = Links.Clean(Str(r, "channel") ?? Str(r, "uploader"));
+
+        // A page that only lists other lists (e.g. a channel's "Videos" tab): open the first one
+        if (items.Count == 0 && nestedLists.Count > 0 && depth == 0)
+        {
+            var (code, stdout, stderr) = await RunAsync(CommonArgs().Concat(new[] { "--flat-playlist", "--yes-playlist", "-J", nestedLists[0] }), null, ct);
+            if (code == 0 && !string.IsNullOrWhiteSpace(stdout))
+            {
+                var inner = await ParsePlaylistAsync(stdout, nestedLists[0], depth + 1, ct);
+                return inner with { Title = listTitle ?? inner.Title, Channel = listChannel ?? inner.Channel, SourceUrl = url };
             }
         }
         if (items.Count == 0) throw new InvalidOperationException("That link didn't contain any downloadable videos.");
-        return new PlaylistInfo(Str(r, "title") ?? "Playlist", Str(r, "channel") ?? Str(r, "uploader"), url, items);
+
+        listTitle ??= Links.Clean(Str(r, "id")) is { } lid ? $"{Links.HostName(url)} · {lid}" : Links.HostName(url) + " playlist";
+        return new PlaylistInfo(listTitle, listChannel, url, items);
+    }
+
+    /// <summary>One video's title / length found by <see cref="LookupTitlesAsync"/>, keyed by the link that was looked up.</summary>
+    public sealed record TitleInfo(string Url, string? Title, double? Duration, string? Channel);
+
+    /// <summary>
+    /// Fetch titles and lengths for videos a flat listing left unnamed. Four yt-dlp processes share the links, and
+    /// each result is reported as soon as it's printed, so the list fills in while the user looks at it.
+    /// </summary>
+    public async Task LookupTitlesAsync(IReadOnlyList<string> urls, IProgress<TitleInfo> found, CancellationToken ct)
+    {
+        const int lanes = 4;
+        var batches = urls.Select((u, i) => (u, i)).GroupBy(x => x.i % lanes).Select(g => g.Select(x => x.u).ToList()).ToList();
+        await Task.WhenAll(batches.Select(b => RunAsync(CommonArgs().Concat(new[]
+        {
+            "--skip-download", "--ignore-errors", "--no-playlist",
+            "--print", "%(original_url)s\t%(duration|)s\t%(uploader|)s\t%(title)s",
+        }).Concat(b), line =>
+        {
+            var p = line.Split('\t');
+            if (p.Length < 4 || !p[0].StartsWith("http", StringComparison.OrdinalIgnoreCase)) return;
+            found.Report(new TitleInfo(p[0], Links.Clean(string.Join('\t', p[3..])),
+                double.TryParse(p[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var dd) ? dd : null,
+                p[2].Length > 0 ? Links.Clean(p[2]) : null));
+        }, ct)));
     }
 
     /// <summary>
@@ -134,7 +219,7 @@ public sealed class YtDlpService
     /// (the caller renames the result to the user's chosen name afterwards).
     /// </summary>
     /// <param name="audioOnly">Only fetch the best audio stream (for MP3/FLAC/M4A/WAV export).</param>
-    /// <param name="preferAac">Prefer YouTube's AAC (m4a) audio - lets an M4A export be a lossless copy.</param>
+    /// <param name="preferAac">Prefer the site's AAC (m4a) audio when it has one - lets an M4A export be a lossless copy.</param>
     public async Task<DownloadResult> DownloadAsync(string url, VideoMetadata meta, string outDir, string tempBase,
         bool audioOnly, bool preferAac, int maxHeight,
         IProgress<DownloadProgress> progress, IProgress<string> log, CancellationToken ct = default)
@@ -236,6 +321,8 @@ public sealed class YtDlpService
     {
         if (JsRuntime == "node") { yield return "--js-runtimes"; yield return "node"; }
         yield return "--no-warnings";
+        // UTF-8 output on Windows too (otherwise --print text such as titles comes out in the system code page)
+        yield return "--encoding"; yield return "utf-8";
         foreach (var a in AuthArgs) yield return a;
     }
 
@@ -262,6 +349,7 @@ public sealed class YtDlpService
         p.ErrorDataReceived += (_, e) => { if (e.Data == null) return; lock (stderr) stderr.AppendLine(e.Data); };
 
         p.Start();
+        using var killOnCancel = ct.Register(() => { try { p.Kill(entireProcessTree: true); } catch { /* already gone */ } });
         p.BeginOutputReadLine();
         p.BeginErrorReadLine();
         try
@@ -299,54 +387,5 @@ public sealed class YtDlpService
             catch { /* bad PATH entry */ }
         }
         return null;
-    }
-
-    /// <summary>Links that are a list of videos rather than one video: /playlist?list=, channel pages.</summary>
-    public static bool IsListUrl(string url)
-    {
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var u)) return false;
-        var path = u.AbsolutePath.ToLowerInvariant();
-        if (path.StartsWith("/playlist")) return true;
-        if (path.StartsWith("/@") || path.StartsWith("/channel/") || path.StartsWith("/c/") || path.StartsWith("/user/")) return true;
-        return false;
-    }
-
-    /// <summary>A single-video link that also carries a playlist (watch?v=...&amp;list=...).</summary>
-    public static bool IsVideoInPlaylist(string url) =>
-        TryGetVideoId(url) != null && GetListId(url) != null;
-
-    public static string? GetListId(string url)
-    {
-        var m = Regex.Match(url, @"[?&]list=([A-Za-z0-9_-]+)");
-        return m.Success ? m.Groups[1].Value : null;
-    }
-
-    /// <summary>
-    /// Pull every link out of pasted text: one per line, or separated by spaces/commas/semicolons.
-    /// Bare 11-character video ids are accepted too. Duplicates are removed, order kept.
-    /// </summary>
-    public static List<string> ParseLinks(string text)
-    {
-        var result = new List<string>();
-        foreach (var raw in Regex.Split(text ?? "", @"[\s,;]+"))
-        {
-            var t = raw.Trim().Trim('"', '\'', '<', '>', '(', ')');
-            if (t.Length == 0) continue;
-            if (!t.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-            {
-                if (Regex.IsMatch(t, @"^[A-Za-z0-9_-]{11}$")) t = "https://www.youtube.com/watch?v=" + t;
-                else if (t.Contains("youtu", StringComparison.OrdinalIgnoreCase)) t = "https://" + t;
-                else continue;
-            }
-            if (!result.Contains(t, StringComparer.OrdinalIgnoreCase)) result.Add(t);
-        }
-        return result;
-    }
-
-    /// <summary>Extract the 11-character video id from common YouTube URL shapes.</summary>
-    public static string? TryGetVideoId(string url)
-    {
-        var m = Regex.Match(url, @"(?:v=|youtu\.be/|shorts/|embed/|live/)([A-Za-z0-9_-]{11})");
-        return m.Success ? m.Groups[1].Value : null;
     }
 }

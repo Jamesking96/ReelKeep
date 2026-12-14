@@ -11,7 +11,10 @@ public sealed record SponsorSegment(double Start, double End, string Category, s
 /// <summary>The useful subset of yt-dlp's info JSON (the full raw JSON is saved alongside as &lt;id&gt;.info.json).</summary>
 public sealed class VideoMetadata
 {
+    /// <summary>Library key: the site's own id, prefixed with the extractor name when it's a plain number - see <see cref="Links.LibraryKey"/>.</summary>
     public string Id { get; set; } = "";
+    /// <summary>yt-dlp's extractor_key (which of its site extractors read the video). Null for entries saved by older versions.</summary>
+    public string? Extractor { get; set; }
     public string Title { get; set; } = "";
     public string WebpageUrl { get; set; } = "";
     public string? Channel { get; set; }
@@ -31,6 +34,8 @@ public sealed class VideoMetadata
     public List<string> Tags { get; set; } = new();
     public List<string> Categories { get; set; } = new();
     public string? ThumbnailUrl { get; set; }
+    /// <summary>Other thumbnail links to try, best first (see <see cref="FromYtDlpJson"/>).</summary>
+    public List<string> ThumbnailCandidates { get; set; } = new();
     public int? Width { get; set; }
     public int? Height { get; set; }
     public double? Fps { get; set; }
@@ -50,8 +55,9 @@ public sealed class VideoMetadata
         var r = doc.RootElement;
         var m = new VideoMetadata
         {
-            Id = Str(r, "id") ?? "",
-            Title = Str(r, "title") ?? "(untitled)",
+            Extractor = Str(r, "extractor_key"),
+            Id = Links.LibraryKey(Str(r, "extractor_key"), Str(r, "id") ?? ""),
+            Title = Links.Clean(Str(r, "title")) ?? "(untitled)",
             WebpageUrl = Str(r, "webpage_url") ?? Str(r, "original_url") ?? "",
             Channel = Str(r, "channel"),
             ChannelId = Str(r, "channel_id"),
@@ -82,17 +88,17 @@ public sealed class VideoMetadata
             DateTime.TryParseExact(d, "yyyyMMdd", null, System.Globalization.DateTimeStyles.None, out var date))
             m.UploadDate = date;
 
-        // Prefer a JPEG thumbnail (WinForms PictureBox can't decode WebP)
-        string? jpg = null;
+        // Every thumbnail yt-dlp knows of, best first, JPEGs ahead of other formats (cover art and older viewers want JPEG).
+        // yt-dlp sorts its list worst -> best; some of the biggest sizes don't exist for every video, so keep fallbacks.
+        var all = new List<string>();
         if (r.TryGetProperty("thumbnails", out var thumbs) && thumbs.ValueKind == JsonValueKind.Array)
-        {
             foreach (var t in thumbs.EnumerateArray())
-            {
-                var url = Str(t, "url");
-                if (url != null && url.Contains(".jpg", StringComparison.OrdinalIgnoreCase)) jpg = url; // list is sorted worst -> best
-            }
-        }
-        m.ThumbnailUrl = jpg ?? (m.Id.Length > 0 ? $"https://i.ytimg.com/vi/{m.Id}/hqdefault.jpg" : Str(r, "thumbnail"));
+                if (Str(t, "url") is { } u) all.Add(u);
+        all.Reverse();
+        if (Str(r, "thumbnail") is { } main && !all.Contains(main)) all.Insert(0, main);
+        static bool IsJpeg(string u) => System.Text.RegularExpressions.Regex.IsMatch(u, @"\.jpe?g(\?|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        m.ThumbnailCandidates = all.Where(IsJpeg).Concat(all.Where(u => !IsJpeg(u))).Distinct().Take(12).ToList();
+        m.ThumbnailUrl = m.ThumbnailCandidates.FirstOrDefault();
 
         if (r.TryGetProperty("chapters", out var chapters) && chapters.ValueKind == JsonValueKind.Array)
             foreach (var c in chapters.EnumerateArray())
@@ -529,6 +535,8 @@ public sealed class AppSettings
     public string DefaultFolder { get; set; } = "";
     /// <summary>How many downloads run at the same time (1–6).</summary>
     public int ParallelDownloads { get; set; } = 2;
+    /// <summary>Downloads left unfinished when the app closed start again by themselves (false = restored paused).</summary>
+    public bool ResumeQueueOnStart { get; set; } = true;
 
     // Player / view
     public bool AutoSkipSponsors { get; set; } = true;
@@ -546,10 +554,6 @@ public sealed class AppSettings
 
     public static string AppDataDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppName);
-
-    /// <summary>Tools folder of the earlier "YouTube Offline Player" example - reused if it already has yt-dlp/ffmpeg.</summary>
-    public static string LegacyToolsDir =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "YouTubeOfflinePlayer", "tools");
 
     private static string SettingsFile => Path.Combine(AppDataDir, "settings.json");
 

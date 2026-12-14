@@ -47,6 +47,7 @@ public sealed class Bridge
             Post("job", JobDto(job));
         };
         engine.Toast += msg => Post("toast", msg);
+        engine.PlaylistItemFound += (list, t) => Post("plItem", new { list, url = t.Url, title = t.Title, len = t.Duration ?? 0, channel = t.Channel });
         engine.PlayRequested += id => Post("play", id);
         engine.TaskProgress += (label, pct) => Post("task", label == null ? null : new { label, pct });
         engine.ReleaseMediaAsync = ReleaseMediaAsync;
@@ -127,13 +128,21 @@ public sealed class Bridge
             // ---- looking things up ----
             case "fetchInfo":
             {
-                var (meta, _) = await _engine.FetchInfoAsync(S(a, "url"));
+                // yt-dlp decides what the link is: one video, a video inside a playlist, or a playlist
+                var probe = await _engine.ProbeLinkAsync(S(a, "url"));
+                if (probe.Playlist is { } list)
+                {
+                    _engine.StartTitleLookup(list);
+                    return new { playlist = PlaylistDto(list) };
+                }
+                var meta = probe.Video!;
                 return new
                 {
                     id = meta.Id, title = meta.Title, channel = meta.Channel ?? meta.Uploader ?? "", len = meta.DurationSeconds ?? 0,
                     date = meta.UploadDate?.ToString("yyyy-MM-dd") ?? "", thumb = meta.ThumbnailUrl,
                     name = _engine.ApplyPattern(meta, SN(a, "pattern")),
                     inLibrary = _engine.Library.Any(e => e.Metadata.Id == meta.Id),
+                    inList = probe.InPlaylist,
                 };
             }
             case "applyPattern":
@@ -141,21 +150,8 @@ public sealed class Bridge
                 var (meta, _) = await _engine.FetchInfoAsync(S(a, "url"));
                 return _engine.ApplyPattern(meta, S(a, "pattern"));
             }
-            case "playlist":
-            {
-                var pl = await _engine.GetPlaylistAsync(S(a, "url"));
-                var inLib = _engine.Library.Select(e => e.Metadata.Id).ToHashSet();
-                var digits = Math.Max(2, pl.Items.Count.ToString().Length);
-                return new
-                {
-                    title = pl.Title, channel = pl.Channel ?? "",
-                    items = pl.Items.Select(p => new
-                    {
-                        n = p.Index.ToString("D" + digits), id = p.Id, title = p.Title, len = p.Duration ?? 0, url = p.Url,
-                        note = p.Unavailable ? "Private" : inLib.Contains(p.Id) ? "In library" : "",
-                    }),
-                };
-            }
+            case "playlist": return PlaylistDto(await _engine.GetPlaylistAsync(S(a, "url")));
+            case "playlistClosed": _engine.CancelTitleLookup(); return null;
 
             // ---- queue ----
             case "enqueue":
@@ -171,7 +167,7 @@ public sealed class Bridge
                     if (url.Length == 0) continue;
                     jobs.Add(new QueueJob
                     {
-                        Url = url, VideoId = SN(it, "id") ?? YtDlpService.TryGetVideoId(url), Title = SN(it, "title") ?? url,
+                        Url = url, VideoId = SN(it, "id"), Title = SN(it, "title") ?? url,
                         NamePrefix = SN(it, "prefix"), NameOverride = SN(it, "name"), Options = options, PlayAfter = playAfter,
                         Folder = SN(it, "folder") ?? folder,
                     });
@@ -199,6 +195,25 @@ public sealed class Bridge
                 var options = B(a, "same", true) ? null : OptionsFrom(a);
                 return _engine.QueueRedownloads(L(a, "ids"), options, keep);
             }
+            case "thumbOptions":
+            {
+                var e = _engine.Get(S(a, "id"));
+                var opts = await _engine.GetThumbnailOptionsAsync(e.Metadata.Id);
+                var nonce = DateTime.UtcNow.Ticks;
+                return new
+                {
+                    options = opts.Select(o => new
+                    {
+                        kind = o.Kind, label = o.Label, note = o.Note,
+                        preview = MediaUrl(e, Path.GetRelativePath(e.Root, o.Preview)) + "&n=" + nonce,
+                    }),
+                    canFrame = _engine.CanGrabFrame(e), isAudio = e.IsAudioOnly,
+                };
+            }
+            case "setThumb":
+                await _engine.SetThumbnailAsync(S(a, "id"), S(a, "kind"), a["t"] is JsonValue ? D(a, "t") : null);
+                return null;
+            case "thumbDone": _engine.ClearThumbnailPreviews(S(a, "id")); return null;
             case "saveClip":
             {
                 var kind = S(a, "kind") switch { "fast" => ClipKind.FastCopy, "audio" => ClipKind.Audio, _ => ClipKind.PreciseMp4 };
@@ -288,6 +303,7 @@ public sealed class Bridge
         if (a["keepExtras"] is JsonValue) s.KeepExtrasOnRedownload = B(a, "keepExtras");
         if (a["volume"] is JsonValue) s.Volume = (int)Math.Clamp(D(a, "volume"), 0, 100);
         if (a["parallel"] is JsonValue) _engine.SetParallelDownloads((int)D(a, "parallel"));
+        if (a["resumeQueue"] is JsonValue) s.ResumeQueueOnStart = B(a, "resumeQueue");
         _engine.SaveSettings();
     }
 
@@ -321,7 +337,7 @@ public sealed class Bridge
                 saveAs = s.SaveAs, quality = s.Quality, audioFmt = s.AudioFormat, pattern = s.NamePattern,
                 numberPlaylist = s.NumberPlaylistFiles, keepExtras = s.KeepExtrasOnRedownload, autoSkip = s.AutoSkipSponsors,
                 volume = s.Volume, viewMode = s.ViewMode, sort = s.Sort, clipKind = s.ClipKind, theme = s.Theme,
-                parallel = _engine.MaxParallel, parallelMax = Engine.MaxParallelLimit,
+                parallel = _engine.MaxParallel, parallelMax = Engine.MaxParallelLimit, resumeQueue = s.ResumeQueueOnStart,
                 cookieSource = s.CookieSource, cookieFile = s.CookieFile, signInBrowsers = Engine.SignInBrowsers,
                 folder = s.DefaultFolder,
             },
@@ -345,6 +361,23 @@ public sealed class Bridge
         url = j.Url, error = j.Error, signIn = j.NeedsSignIn,
         folder = j.Target != null ? j.Target.Folder : j.Folder,
     };
+
+    /// <summary>A playlist for the picker. Items whose titles the site didn't list arrive later as "plItem" events.</summary>
+    private object PlaylistDto(PlaylistInfo pl)
+    {
+        var inLib = _engine.Library.Select(e => e.Metadata.Id).ToHashSet();
+        var digits = Math.Max(2, pl.Items.Count.ToString().Length);
+        return new
+        {
+            title = pl.Title, channel = pl.Channel ?? "", url = pl.SourceUrl,
+            items = pl.Items.Select(p => new
+            {
+                n = p.Index.ToString("D" + digits), id = p.Id.Length > 0 ? p.Id : null, url = p.Url,
+                title = p.Title.Length > 0 ? p.Title : p.Url, pending = p.Title.Length == 0 && !p.Unavailable, len = p.Duration ?? 0,
+                note = p.Unavailable ? "Private" : p.Id.Length > 0 && inLib.Contains(p.Id) ? "In library" : "",
+            }),
+        };
+    }
 
     private object EntryDto(LibraryEntry e)
     {

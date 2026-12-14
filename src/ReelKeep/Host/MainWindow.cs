@@ -43,7 +43,7 @@ public sealed class MainWindow : Form
                 _assets[name.Replace('\\', '/')["wwwroot/".Length..]] = name;
 
         Load += async (_, _) => await InitAsync();
-        FormClosing += (_, _) => SaveBounds();
+        FormClosing += (_, _) => { SaveBounds(); _engine.Shutdown(); };
 
         // "Auto" follows Windows: repaint the title bar when the user switches app mode
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;

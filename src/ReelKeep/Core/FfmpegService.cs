@@ -22,7 +22,7 @@ public static class AudioFormats
 
     public static string Describe(AudioFormat f) => f switch
     {
-        AudioFormat.M4A => "M4A (AAC) – recommended: YouTube's own AAC audio copied bit-for-bit, no quality loss, small, tags + cover art, plays everywhere.",
+        AudioFormat.M4A => "M4A (AAC) – recommended: the site's own AAC audio copied bit-for-bit when it has one (no quality loss), small, tags + cover art, plays everywhere.",
         AudioFormat.MP3 => "MP3 320 kbps – maximum compatibility (old players, car stereos). Re-encoded, so a tiny generational loss.",
         AudioFormat.FLAC => "FLAC 16-bit – lossless container. The source is already lossy, so no quality gain vs M4A, just ~5x bigger. Good for editing software.",
         AudioFormat.WAV => "WAV 16-bit PCM – uncompressed, largest (~10 MB/min). For DAWs/editors that need raw audio. No cover art.",
@@ -36,7 +36,7 @@ public static class AudioFormats
 }
 
 /// <summary>
-/// Wrapper around ffmpeg / ffprobe. Used for: merging YouTube video+audio (via yt-dlp),
+/// Wrapper around ffmpeg / ffprobe. Used for: merging separate video + audio streams (via yt-dlp),
 /// exporting audio (MP3/FLAC/M4A/WAV with tags and cover art) and cutting clips.
 /// If ffmpeg isn't installed the app downloads a static build (yt-dlp's own FFmpeg-Builds) into its tools folder.
 /// </summary>
@@ -57,7 +57,7 @@ public sealed class FfmpegService
 
     private string? Find(string exe)
     {
-        foreach (var c in new[] { Path.Combine(ToolsDir, exe), Path.Combine(AppContext.BaseDirectory, exe), Path.Combine(AppSettings.LegacyToolsDir, exe) })
+        foreach (var c in new[] { Path.Combine(ToolsDir, exe), Path.Combine(AppContext.BaseDirectory, exe) })
             if (File.Exists(c)) return c;
         foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {
@@ -269,6 +269,51 @@ public sealed class FfmpegService
         progress?.Report(100);
     }
 
+    // ---- Thumbnails -----------------------------------------------------------------------------------
+
+    /// <summary>Index of the cover-art stream embedded in a media file (an "attached picture"), or null if it has none.</summary>
+    public async Task<int?> FindAttachedPictureAsync(string file, CancellationToken ct = default)
+    {
+        if (FfprobePath == null) return null;
+        var (code, stdout, _) = await RunRawAsync(FfprobePath, new[]
+        {
+            "-v", "error", "-select_streams", "v", "-show_entries", "stream=index:stream_disposition=attached_pic", "-of", "csv=p=0", file,
+        }, null, ct);
+        if (code != 0) return null;
+        foreach (var line in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var p = line.Split(',');
+            if (p.Length >= 2 && p[1] == "1" && int.TryParse(p[0], out var idx)) return idx;
+        }
+        return null;
+    }
+
+    /// <summary>Save one stream of a media file (e.g. its cover art) as a JPEG.</summary>
+    public Task SaveStreamAsJpegAsync(string file, int streamIndex, string outJpg, CancellationToken ct = default) =>
+        RunImageAsync(new[] { "-i", file, "-map", "0:" + streamIndex, "-frames:v", "1", "-q:v", "2", outJpg }, outJpg, ct);
+
+    /// <summary>Save the video frame at <paramref name="seconds"/> as a JPEG.</summary>
+    public Task SaveFrameAsJpegAsync(string video, double seconds, string outJpg, CancellationToken ct = default) =>
+        RunImageAsync(new[]
+        {
+            "-ss", Math.Max(0, seconds).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture),
+            "-i", video, "-map", "0:V:0", "-frames:v", "1", "-q:v", "2", outJpg,
+        }, outJpg, ct);
+
+    /// <summary>Convert any image ffmpeg can read (PNG, WebP...) to a JPEG.</summary>
+    public Task ConvertToJpegAsync(string image, string outJpg, CancellationToken ct = default) =>
+        RunImageAsync(new[] { "-i", image, "-frames:v", "1", "-q:v", "2", outJpg }, outJpg, ct);
+
+    private async Task RunImageAsync(string[] args, string outJpg, CancellationToken ct)
+    {
+        if (FfmpegPath == null) throw new InvalidOperationException("ffmpeg is needed for this – install it from the setup prompt.");
+        try { if (File.Exists(outJpg)) File.Delete(outJpg); } catch { /* overwritten below */ }
+        var (code, _, stderr) = await RunRawAsync(FfmpegPath, new[] { "-y", "-v", "error" }.Concat(args), null, ct);
+        if (code != 0 || !File.Exists(outJpg) || new FileInfo(outJpg).Length == 0)
+            throw new InvalidOperationException("ffmpeg couldn't make the image: " +
+                (stderr.Split('\n', StringSplitOptions.RemoveEmptyEntries).LastOrDefault()?.Trim() ?? "unknown error"));
+    }
+
     private static async Task<(int, string, string)> RunRawAsync(string exe, IEnumerable<string> args, Action<string>? onLine, CancellationToken ct)
     {
         var psi = new ProcessStartInfo(exe)
@@ -283,6 +328,7 @@ public sealed class FfmpegService
         p.OutputDataReceived += (_, e) => { if (e.Data == null) return; lock (so) so.AppendLine(e.Data); onLine?.Invoke(e.Data); };
         p.ErrorDataReceived += (_, e) => { if (e.Data == null) return; lock (se) se.AppendLine(e.Data); };
         p.Start();
+        using var killOnCancel = ct.Register(() => { try { p.Kill(true); } catch { /* already gone */ } });
         p.BeginOutputReadLine();
         p.BeginErrorReadLine();
         try { await p.WaitForExitAsync(ct); }
