@@ -3,6 +3,36 @@
 All notable changes to ReelKeep. Versions follow `major.minor.patch`; each one is on the
 [Releases](https://github.com/Jamesking96/ReelKeep/releases) page with a ready-to-run `ReelKeep.exe`.
 
+## Unreleased
+
+### Added
+- **Playlists from any site.** ReelKeep no longer has rules for particular sites: it asks yt-dlp what a pasted link
+  is – one video, a playlist / channel / user page, or a video that belongs to a playlist – so playlists work from
+  every site yt-dlp supports. A page that only lists other lists (a channel's tabs) opens its first list.
+- **Whole playlist** button whenever yt-dlp reports that a pasted video belongs to a playlist.
+- Playlists whose listing has no titles show the picker straight away and fill titles and lengths in as they're found.
+- Several pasted links that include playlist links: each playlist is expanded into its videos in the queue.
+- **Thumbnail…** (right-click menu, and *Change thumbnail…* in Details): choose where an item's thumbnail comes from –
+  the JPG beside the video, cover art built into the video / audio file, or the video's own thumbnail on its site –
+  with previews. If none exist, *Pick a frame in the player* opens the video; pause on any frame and press
+  *Use this frame*. The app's copy and the JPG beside the video are both updated.
+- **The queue survives restarts.** Waiting, downloading and failed items are saved (`queue.json` beside the settings)
+  and come back when ReelKeep opens; a download that was cut off starts again. A new option on the Queue page,
+  *Carry on unfinished downloads automatically when ReelKeep opens*, decides whether they start by themselves (on by
+  default) or wait, paused, for *Start / Resume*.
+
+### Fixed
+- Closing ReelKeep mid-download now stops yt-dlp / ffmpeg instead of leaving them running in the background.
+
+### Changed
+- No site is named anywhere in the code or the UI; anything site-specific comes from yt-dlp at run time.
+- Library ids that are plain numbers get yt-dlp's extractor name in front (`<extractor>-123456`) so ids from
+  different sites can't collide.
+- Titles that sites send HTML-escaped (`&#039;`) are decoded; thumbnails are tried from every candidate yt-dlp
+  lists; the right-click menu says *Open on <host>*.
+- SponsorBlock lookups send only a 4-character hash prefix of the video id (the API's private lookup), so they're
+  made for every item without revealing which video it is.
+
 ## 1.1.0 — 2026-10-12
 
 ### Added

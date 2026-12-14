@@ -32,21 +32,17 @@ export const fmtSize = b => {
   return Math.max(1, Math.round(b / 1024)) + ' KB';
 };
 
-/** What's been pasted: one video, a playlist/channel, or several links. */
+/** A link's host for display ("example.com"). ReelKeep has no per-site rules - yt-dlp decides what a link is. */
+export const hostName = url => { try { return new URL(url).hostname.replace(/^(www|m)\./i, ''); } catch { return 'the site'; } };
+
+/** What's been pasted: one link or several. Whether a link is a video or a playlist is asked of yt-dlp (fetchInfo). */
 export function linkKind(v) {
   const urls = String(v || '').split(/[\s,;]+/).map(x => x.trim()).filter(x => /^https?:\/\//i.test(x));
   const unique = [...new Set(urls)];
   if (unique.length > 1) return { kind: 'multi', urls: unique };
-  if (unique.length === 1) {
-    const u = unique[0];
-    const isVideo = /[?&]v=|youtu\.be\/|\/shorts\/|\/live\//i.test(u);
-    if (!isVideo && (/\/playlist\b|[?&]list=|\/@|\/channel\/|\/c\/|\/user\//i.test(u))) return { kind: 'playlist', urls: unique };
-    return { kind: 'single', urls: unique, inList: /[?&]list=/.test(u) };
-  }
+  if (unique.length === 1) return { kind: 'single', urls: unique };
   return { kind: '', urls: [] };
 }
-
-export const listIdOf = url => (String(url).match(/[?&]list=([\w-]+)/) || [])[1];
 
 export const Corners = () => html`<i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>`;
 

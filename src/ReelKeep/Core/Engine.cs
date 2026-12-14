@@ -98,7 +98,7 @@ public sealed class Engine
     /// <summary>Set by the host: stop playing an item's files so Windows lets us rename, replace or delete them.</summary>
     public Func<string, Task>? ReleaseMediaAsync { get; set; }
 
-    private readonly Dictionary<string, (VideoMetadata Meta, string Raw, DateTime At)> _infoCache = new();
+    private readonly Dictionary<string, (ProbeResult Result, DateTime At)> _infoCache = new();
     private readonly HashSet<string> _busy = new();
     private readonly SemaphoreSlim _taskLane = new(1, 1);
     /// <summary>Downloads running right now (at most <see cref="MaxParallel"/>).</summary>
@@ -122,6 +122,8 @@ public sealed class Engine
     {
         ApplySignIn();
         LoadLibrary();
+        var restored = RestoreQueue();
+        Changed += ScheduleQueueSave; // from here on, every queue change is written to disk
         Changed?.Invoke();
         try
         {
@@ -136,8 +138,61 @@ public sealed class Engine
             ToolsError = "Couldn't prepare yt-dlp: " + ex.Message;
         }
         Changed?.Invoke();
+        if (restored > 0)
+            Toast?.Invoke($"{restored} unfinished download{(restored == 1 ? "" : "s")} restored from last time" +
+                          (QueuePaused ? " – press Start / Resume in the Queue to continue" : ""));
         Pump();
         _ = BackfillThumbnailsAsync();
+    }
+
+    // =========================================================================================
+    // Queue persistence (see QueueStore)
+    // =========================================================================================
+    private bool _saveScheduled, _shuttingDown;
+
+    /// <summary>Put back the jobs that were unfinished or failed when the app last closed. Returns how many.</summary>
+    private int RestoreQueue()
+    {
+        var count = 0;
+        foreach (var s in QueueStore.Load())
+        {
+            LibraryEntry? target = null;
+            if (s.TargetId != null && (target = Library.FirstOrDefault(e => e.Metadata.Id == s.TargetId)) == null) continue; // item since deleted
+            Queue.Add(new QueueJob
+            {
+                Url = s.Url, VideoId = s.VideoId, Title = s.Title, NamePrefix = s.NamePrefix, NameOverride = s.NameOverride,
+                Options = new DownloadOptions(s.Mode, s.Format, s.MaxHeight), Folder = s.Folder ?? "",
+                Target = target, KeepExtras = s.KeepExtras,
+                State = s.Failed ? JobState.Failed : JobState.Waiting,
+                Detail = s.Failed ? s.Detail ?? "Failed" : "", Error = s.Error, NeedsSignIn = s.NeedsSignIn,
+            });
+            count++;
+        }
+        if (Queue.Any(j => j.State == JobState.Waiting) && !Settings.ResumeQueueOnStart) QueuePaused = true;
+        return count;
+    }
+
+    /// <summary>Write the queue shortly after it changes (several changes in a burst are written once).</summary>
+    private async void ScheduleQueueSave()
+    {
+        if (_saveScheduled || _shuttingDown) return;
+        _saveScheduled = true;
+        try { await Task.Delay(750); }
+        finally { _saveScheduled = false; }
+        if (!_shuttingDown) QueueStore.Save(Queue);
+    }
+
+    /// <summary>
+    /// The app is closing: save the queue (running downloads are saved as waiting, so they start again next time),
+    /// then stop every running download so no yt-dlp / ffmpeg keeps working in the background.
+    /// </summary>
+    public void Shutdown()
+    {
+        if (_shuttingDown) return;
+        QueueStore.Save(Queue);
+        _shuttingDown = true;
+        foreach (var job in _active.ToList())
+            try { job.Cts?.Cancel(); } catch { /* already finished */ }
     }
 
     /// <summary>Download ffmpeg (needed to merge video+audio, save audio and cut clips).</summary>
@@ -244,19 +299,61 @@ public sealed class Engine
     // =========================================================================================
     // Looking things up
     // =========================================================================================
-    public async Task<(VideoMetadata Meta, string Raw)> FetchInfoAsync(string url, CancellationToken ct = default)
+    /// <summary>What a link is - one video, a video inside a playlist, or a playlist (cached for 20 minutes).</summary>
+    public async Task<ProbeResult> ProbeLinkAsync(string url, CancellationToken ct = default)
     {
         RequireTools();
-        if (_infoCache.TryGetValue(url, out var c) && DateTime.Now - c.At < TimeSpan.FromMinutes(20)) return (c.Meta, c.Raw);
-        var (meta, raw) = await YtDlp.GetMetadataAsync(url, ct);
-        _infoCache[url] = (meta, raw, DateTime.Now);
-        return (meta, raw);
+        if (_infoCache.TryGetValue(url, out var c) && DateTime.Now - c.At < TimeSpan.FromMinutes(20)) return c.Result;
+        var result = await YtDlp.ProbeAsync(url, ct);
+        _infoCache[url] = (result, DateTime.Now);
+        return result;
     }
 
-    public Task<PlaylistInfo> GetPlaylistAsync(string url, CancellationToken ct = default)
+    /// <summary>A single video's metadata (fails for a playlist link).</summary>
+    public async Task<(VideoMetadata Meta, string Raw)> FetchInfoAsync(string url, CancellationToken ct = default)
+    {
+        var r = await ProbeLinkAsync(url, ct);
+        if (r.Video == null) throw new InvalidOperationException("That link is a playlist, not a single video.");
+        return (r.Video, r.RawJson!);
+    }
+
+    public async Task<PlaylistInfo> GetPlaylistAsync(string url, CancellationToken ct = default)
     {
         RequireTools();
-        return YtDlp.GetPlaylistAsync(url, ct);
+        var pl = await YtDlp.GetPlaylistAsync(url, ct);
+        StartTitleLookup(pl);
+        return pl;
+    }
+
+    /// <summary>Titles/lengths found for a playlist the UI is showing: (playlist link, video).</summary>
+    public event Action<string, YtDlpService.TitleInfo>? PlaylistItemFound;
+    private CancellationTokenSource? _titleLookup;
+    /// <summary>Unnamed videos looked up per playlist (each takes a moment; four run at once).</summary>
+    public const int MaxTitleLookups = 300;
+
+    /// <summary>Some sites list videos without titles: look them up in the background and report each one.</summary>
+    public void StartTitleLookup(PlaylistInfo pl)
+    {
+        CancelTitleLookup();
+        var missing = pl.Items.Where(i => i.Title.Length == 0 && !i.Unavailable).Select(i => i.Url).Take(MaxTitleLookups).ToList();
+        if (missing.Count == 0) return;
+        var cts = _titleLookup = new CancellationTokenSource();
+        var found = new Progress<YtDlpService.TitleInfo>(t => { if (!cts.IsCancellationRequested) PlaylistItemFound?.Invoke(pl.SourceUrl, t); });
+        _ = RunLookupAsync();
+
+        async Task RunLookupAsync()
+        {
+            try { await YtDlp.LookupTitlesAsync(missing, found, cts.Token); }
+            catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException) { /* closed, or a link failed */ }
+            catch (Exception ex) { Debug.WriteLine("Title lookup failed: " + ex.Message); }
+        }
+    }
+
+    /// <summary>The playlist picker closed: stop looking up titles.</summary>
+    public void CancelTitleLookup()
+    {
+        _titleLookup?.Cancel();
+        _titleLookup = null;
     }
 
     public string ApplyPattern(VideoMetadata meta, string? pattern = null) => LibraryOps.ApplyPattern(pattern ?? Settings.NamePattern, meta);
@@ -408,6 +505,25 @@ public sealed class Engine
         }
     }
 
+    /// <summary>
+    /// A queued link turned out to be a playlist (e.g. one of several pasted links): queue each of its videos right
+    /// after it, with the same settings, numbered like the playlist picker does.
+    /// </summary>
+    private (JobState, string) ExpandPlaylistJob(QueueJob job, PlaylistInfo pl)
+    {
+        var digits = Math.Max(2, pl.Items.Count.ToString().Length);
+        var jobs = pl.Items.Where(i => !i.Unavailable).Select(i => new QueueJob
+        {
+            Url = i.Url, VideoId = i.Id.Length > 0 ? i.Id : null, Title = i.Title.Length > 0 ? i.Title : i.Url,
+            NamePrefix = Settings.NumberPlaylistFiles ? i.Index.ToString("D" + digits) + " - " : null,
+            Options = job.Options, Folder = job.Folder, KeepExtras = job.KeepExtras,
+        }).Where(j => !Queue.Any(q => q.State is JobState.Waiting or JobState.Working && q.Target == null && SameVideo(q, j))).ToList();
+        var at = Queue.IndexOf(job);
+        Queue.InsertRange(at < 0 ? Queue.Count : at + 1, jobs);
+        job.Title = pl.Title;
+        return (JobState.Done, $"Playlist – {jobs.Count} video{(jobs.Count == 1 ? "" : "s")} queued");
+    }
+
     /// <summary>Another job is working on this video (two links to the same video, or a save/convert in
     /// progress): wait for it to finish rather than downloading the same thing twice.</summary>
     private async Task WaitUntilFreeAsync(QueueJob job, string videoId, CancellationToken ct)
@@ -502,7 +618,9 @@ public sealed class Engine
         if (existing != null) return await HandleExistingAsync(job, existing, ct);
 
         ReportJob(job, 0, "Reading info…");
-        var (meta, raw) = await FetchInfoAsync(job.Url, ct);
+        var probe = await ProbeLinkAsync(job.Url, ct);
+        if (probe.Playlist is { } list) return ExpandPlaylistJob(job, list);
+        var (meta, raw) = (probe.Video!, probe.RawJson!);
         job.VideoId = meta.Id;
         if (string.IsNullOrEmpty(job.Title) || job.Title.StartsWith("http")) job.Title = meta.Title;
         await WaitUntilFreeAsync(job, meta.Id, ct);
@@ -589,6 +707,7 @@ public sealed class Engine
             }
 
             await ProbeAsync(entry);
+            // Community skip segments; videos the service has no data for simply get none
             try { entry.SponsorSegments = await SponsorBlockService.GetSegmentsAsync(meta.Id, ct); }
             catch (Exception ex) when (ex is not OperationCanceledException) { Debug.WriteLine("SponsorBlock lookup failed: " + ex.Message); }
             entry.Save();
@@ -797,6 +916,144 @@ public sealed class Engine
         }
     }
 
+    // =========================================================================================
+    // Thumbnail (choose where an item's thumbnail comes from)
+    // =========================================================================================
+    /// <summary>One place a thumbnail can come from. <see cref="Preview"/> is an image file the UI can show.</summary>
+    public sealed record ThumbnailOption(string Kind, string Label, string Note, string Preview);
+
+    private static string ThumbPreviewPath(LibraryEntry e, string kind) => Path.Combine(e.SidecarDir, $"{e.Metadata.Id}.preview-{kind}.jpg");
+    private static readonly string[] ImageExtensions = { ".jpg", ".jpeg", ".png", ".webp" };
+    private static bool SamePath(string? a, string? b) =>
+        a != null && b != null && string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The JPG beside the video: the item's thumbnail file, or an image named like the video that was put there.</summary>
+    private static string? ThumbnailImageBesideVideo(LibraryEntry e)
+    {
+        if (e.Files.FirstOrDefault(f => f.Role == FileRole.Thumbnail) is { } t && File.Exists(e.FullPath(t))) return e.FullPath(t);
+        var names = new[] { e.Name, e.MainPath is { } mp ? Path.GetFileNameWithoutExtension(mp) : null }
+            .Where(n => !string.IsNullOrEmpty(n)).Distinct(StringComparer.OrdinalIgnoreCase);
+        foreach (var n in names)
+            foreach (var ext in ImageExtensions)
+                if (Path.Combine(e.MediaDir, n + ext) is var p && File.Exists(p)) return p;
+        return null;
+    }
+
+    /// <summary>Whether a frame can be taken from this item's video (a video file is present and ffmpeg is installed).</summary>
+    public bool CanGrabFrame(LibraryEntry e) => !e.IsAudioOnly && Ffmpeg.IsAvailable && e.MainPath is { } mp && File.Exists(mp);
+
+    /// <summary>
+    /// The thumbnails available for an item: the JPG beside the video, cover art built into the video file, and the
+    /// video's own thumbnail on its site. Previews are written to the .library folder.
+    /// </summary>
+    public async Task<List<ThumbnailOption>> GetThumbnailOptionsAsync(string id)
+    {
+        var e = Get(id);
+        Directory.CreateDirectory(e.SidecarDir);
+        var options = new List<ThumbnailOption>();
+
+        if (ThumbnailImageBesideVideo(e) is { } img)
+            options.Add(new("file", "JPG file", Path.GetFileName(img), img));
+
+        if (Ffmpeg.IsAvailable)
+            foreach (var f in e.Files.Where(f => f.Role is FileRole.Main or FileRole.SeparateAudio or FileRole.AudioExport))
+            {
+                var path = e.FullPath(f);
+                if (!File.Exists(path) || await Ffmpeg.FindAttachedPictureAsync(path) is not { } stream) continue;
+                var preview = ThumbPreviewPath(e, "embedded");
+                try { await Ffmpeg.SaveStreamAsJpegAsync(path, stream, preview); }
+                catch (Exception ex) { Debug.WriteLine("Cover art: " + ex.Message); continue; }
+                options.Add(new("embedded", f.Role == FileRole.Main && !e.IsAudioOnly ? "Built into the video file" : "Built into the audio file",
+                    "Cover art inside " + f.FileName, preview));
+                break;
+            }
+
+        // The site's own thumbnail. Items saved before every candidate was recorded get them from their saved info JSON.
+        var meta = e.Metadata;
+        if (meta.ThumbnailCandidates.Count == 0 && File.Exists(e.InfoFile))
+            try { meta = VideoMetadata.FromYtDlpJson(await File.ReadAllTextAsync(e.InfoFile)); } catch { /* use what we have */ }
+        if (!string.IsNullOrEmpty(meta.ThumbnailUrl) || meta.ThumbnailCandidates.Count > 0)
+        {
+            var preview = ThumbPreviewPath(e, "online");
+            LibraryOps.TryDelete(preview);
+            try { await TryDownloadThumbnailAsync(meta, preview, CancellationToken.None); } catch { /* offline */ }
+            if (File.Exists(preview))
+                options.Add(new("online", "Video's own thumbnail", "The original from " + Links.HostName(e.Metadata.WebpageUrl), preview));
+        }
+        return options;
+    }
+
+    /// <summary>
+    /// Make an item's thumbnail come from <paramref name="kind"/>: "file", "embedded", "online" (see
+    /// <see cref="GetThumbnailOptionsAsync"/>) or "frame" (the video frame at <paramref name="seconds"/>).
+    /// Updates both the app's copy and the "&lt;name&gt;.jpg" beside the video.
+    /// </summary>
+    public async Task SetThumbnailAsync(string id, string kind, double? seconds)
+    {
+        var e = Get(id);
+        await _taskLane.WaitAsync();
+        try
+        {
+            Directory.CreateDirectory(e.SidecarDir);
+            string source;
+            switch (kind)
+            {
+                case "file":
+                    source = ThumbnailImageBesideVideo(e) ?? throw new InvalidOperationException("There's no JPG beside the video any more.");
+                    break;
+                case "embedded":
+                case "online":
+                    source = ThumbPreviewPath(e, kind);
+                    if (!File.Exists(source)) throw new InvalidOperationException("That thumbnail isn't available any more – open Thumbnail… again.");
+                    break;
+                case "frame":
+                    if (!CanGrabFrame(e)) throw new InvalidOperationException(e.IsAudioOnly ? "Audio items have no video frames." : "ffmpeg and the video file are needed to take a frame.");
+                    source = ThumbPreviewPath(e, "frame");
+                    await Ffmpeg.SaveFrameAsJpegAsync(e.MainPath!, seconds ?? 0, source);
+                    break;
+                default: throw new ArgumentException("Unknown thumbnail source: " + kind);
+            }
+
+            var jpg = source;
+            if (Path.GetExtension(source).ToLowerInvariant() is not (".jpg" or ".jpeg"))
+            {
+                RequireFfmpeg();
+                jpg = ThumbPreviewPath(e, "converted");
+                await Ffmpeg.ConvertToJpegAsync(source, jpg);
+            }
+
+            void CopyTo(string dest)
+            {
+                if (SamePath(jpg, dest)) return;
+                File.Copy(jpg, dest, overwrite: true);
+                File.SetLastWriteTimeUtc(dest, DateTime.UtcNow); // new timestamp, so the UI doesn't show a cached image
+            }
+
+            await RetryIo(() => CopyTo(e.ThumbnailPath));
+            if (e.Files.FirstOrDefault(f => f.Role == FileRole.Thumbnail) is { } thumbFile)
+                await RetryIo(() => CopyTo(e.FullPath(thumbFile)));
+            else if (kind == "file" && SamePath(Path.GetDirectoryName(source), e.MediaDir) &&
+                     string.Equals(Path.GetFileName(source), e.Name + ".jpg", StringComparison.OrdinalIgnoreCase))
+                e.Files.Add(new EntryFile { Role = FileRole.Thumbnail, Format = "JPG", FileName = Path.GetFileName(source) }); // adopt it as is
+            else
+                LibraryOps.AddThumbnailCopy(e);
+            e.Save();
+        }
+        finally
+        {
+            _taskLane.Release();
+            ClearThumbnailPreviews(id);
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>Remove the preview images made by <see cref="GetThumbnailOptionsAsync"/>.</summary>
+    public void ClearThumbnailPreviews(string id)
+    {
+        if (Library.FirstOrDefault(x => x.Metadata.Id == id) is not { } e || !Directory.Exists(e.SidecarDir)) return;
+        foreach (var f in Directory.EnumerateFiles(e.SidecarDir, e.Metadata.Id + ".preview-*.jpg")) LibraryOps.TryDelete(f);
+    }
+
     public async Task RenameEntryAsync(string id, string newName)
     {
         var e = Get(id);
@@ -919,14 +1176,12 @@ public sealed class Engine
         e.Metadata.WebpageUrl,
         e.Metadata.Description);
 
-    /// <summary>Best available thumbnail; not every video has a max-resolution one, so fall back through YouTube's sizes.</summary>
+    /// <summary>Best available thumbnail: the candidates yt-dlp listed, best first (not every size exists for every video).</summary>
     public static async Task TryDownloadThumbnailAsync(VideoMetadata meta, string path, CancellationToken ct)
     {
         var candidates = new List<string>();
         if (!string.IsNullOrEmpty(meta.ThumbnailUrl)) candidates.Add(meta.ThumbnailUrl);
-        if (!string.IsNullOrEmpty(meta.Id))
-            foreach (var size in new[] { "maxresdefault", "sddefault", "hqdefault", "mqdefault" })
-                candidates.Add($"https://i.ytimg.com/vi/{meta.Id}/{size}.jpg");
+        candidates.AddRange(meta.ThumbnailCandidates);
 
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
         foreach (var url in candidates.Distinct())

@@ -27,7 +27,8 @@ so months later you still know exactly where each one came from.
 
 ## Features
 
-- **Paste a link, several links, or a whole playlist / channel** and pick what to keep.
+- **Paste a link, several links, or a whole playlist / channel** and pick what to keep. Works with any site yt-dlp
+  supports – videos, playlists, channels and user pages alike; ReelKeep itself has no per-site code.
 - **Download queue** with up to 6 at a time, pause / resume and retry.
 - **Save as video, audio, or both** — audio as M4A, MP3, FLAC or WAV, tagged with title, creator and cover art.
 - **Library** with search, sort, grid / list views, multi-select and a right-click menu.

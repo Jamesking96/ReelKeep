@@ -2,13 +2,13 @@
 // Plain ES modules + Preact/htm, no build step. The native host (C#) does the real work; see bridge.js.
 import { html, render, Component } from './vendor/preact-htm.js';
 import { call, on, inHost } from './bridge.js';
-import { fmt, fmt1, mmss, parseT, pct, fmtSize, linkKind, listIdOf, Corners, Icon, applyTheme, onSystemThemeChange } from './util.js';
+import { fmt, fmt1, mmss, parseT, pct, fmtSize, linkKind, hostName, Corners, Icon, applyTheme, onSystemThemeChange } from './util.js';
 
 const SA_LABEL = { video: 'Video', audio: 'Audio only', va: 'Video + audio' };
 const QUALITIES = ['Best', '2160p', '1440p', '1080p', '720p', '480p', '360p'];
 const AUDIO_FMTS = [['M4A', 'M4A (recommended)'], ['MP3', 'MP3 · 320k'], ['FLAC', 'FLAC · lossless'], ['WAV', 'WAV · PCM']];
 const AUDIO_HINTS = {
-  M4A: "YouTube's AAC copied bit-for-bit — small, cover art, plays everywhere.",
+  M4A: "The site's own AAC copied bit-for-bit when it has one — small, cover art, plays everywhere.",
   MP3: '320 kbps — for old players and car stereos.',
   FLAC: 'Lossless, ~5× bigger. No gain over M4A; for editing software.',
   WAV: 'Raw PCM for DAWs. Largest, no cover art.',
@@ -33,6 +33,7 @@ class App extends Component {
     playingId: null, playing: false, t: 0, dur: 0, vol: 80, muted: false, rate: 1, autoSkip: true,
     playerOpen: false, theater: false, tab: 'details', rawJson: null,
     clipS: null, clipE: null, clipKind: 'mp4', clipName: null, previewEnd: null,
+    thumbId: null, thumbOpts: null, thumbPick: null,
     paste: '', fetched: null, fetching: false, fetchErr: null, optsOpen: false,
     saveAs: 'va', quality: 'Best', audioFmt: 'M4A', pattern: '{title}', fileName: '',
     menu: null, dlg: null, dlgBusy: false, renameVal: '', renameTarget: null, redlIds: [], keep: true,
@@ -50,6 +51,10 @@ class App extends Component {
     on('state', d => this.applyState(d));
     on('job', j => this.setState(s => ({ data: { ...s.data, queue: s.data.queue.map(x => x.id === j.id ? { ...x, ...j } : x) } })));
     on('toast', m => this.toast(m));
+    // Titles the site didn't list, found in the background while the playlist picker is open
+    on('plItem', t => this.setState(s => !s.pl || s.pl.url !== t.list ? null : {
+      pl: { ...s.pl, items: s.pl.items.map(p => p.url !== t.url ? p : { ...p, title: t.title || p.title, len: p.len || t.len, pending: false }) },
+    }));
     on('play', id => this.play(id, true));
     on('task', t => this.setState({ task: t }));
     on('release', r => this.release(r));
@@ -242,7 +247,7 @@ class App extends Component {
       return;
     }
     this.lastSkip = null;
-    this.setState({ playingId: id, t: 0, dur: 0, playing: true, playerOpen: open || s.playerOpen, clipS: null, clipE: null, clipName: null, previewEnd: null, menu: null, rawJson: null });
+    this.setState({ playingId: id, t: 0, dur: 0, playing: true, playerOpen: open || s.playerOpen, clipS: null, clipE: null, clipName: null, previewEnd: null, menu: null, rawJson: null, thumbPick: null });
   }
 
   togglePlay() {
@@ -348,6 +353,7 @@ class App extends Component {
       try {
         const f = await call('fetchInfo', { url: k.urls[0], pattern: this.state.pattern });
         if (seq !== this.fetchSeq) return;
+        if (f.playlist) { this.setState({ fetching: false }); this.openPlaylist(k.urls[0], [], undefined, f.playlist); return; }
         this.setState({ fetching: false, fetched: { ...f, url: k.urls[0] }, optsOpen: true, fileName: f.name });
       } catch (e) {
         if (seq !== this.fetchSeq) return;
@@ -368,21 +374,18 @@ class App extends Component {
     const s = this.state, k = linkKind(s.paste);
     if (k.kind === 'single') { if (s.fetched) this.download(false); return; }
     if (k.kind === 'multi') {
-      const lists = k.urls.filter(u => linkKind(u).kind === 'playlist'), singles = k.urls.filter(u => linkKind(u).kind !== 'playlist');
-      if (singles.length) await this.enqueueUrls(singles).catch(() => {});
+      // Playlist links among them are expanded into their videos when the queue reaches them
+      await this.enqueueUrls(k.urls).catch(() => {});
       this.setState({ paste: '' });
-      if (lists.length) this.openPlaylist(lists[0], lists.slice(1));
-      return;
     }
-    if (k.kind === 'playlist') this.openPlaylist(k.urls[0], []);
   }
 
-  async openPlaylist(url, rest, folder) {
-    this.setState({ dlg: 'playlist', pl: { loading: true, url, items: [] }, pendingPlaylists: rest, plFolder: folder ?? this.state.folder });
-    try {
-      const p = await call('playlist', { url });
-      this.setState({ pl: { ...p, url, items: p.items.map(x => ({ ...x, checked: !x.note })) } });
-    } catch (e) { this.setState({ dlg: null, pl: null }); this.fail(e); }
+  async openPlaylist(url, rest, folder, loaded) {
+    const show = p => this.setState({ pl: { ...p, url: p.url || url, items: p.items.map(x => ({ ...x, checked: !x.note })) } });
+    this.setState({ dlg: 'playlist', pl: { loading: !loaded, url, items: [] }, pendingPlaylists: rest || [], plFolder: folder ?? this.state.folder });
+    if (loaded) { show(loaded); return; }
+    try { show(await call('playlist', { url })); }
+    catch (e) { this.setState({ dlg: null, pl: null }); this.fail(e); }
   }
 
   async download(andPlay) {
@@ -555,6 +558,50 @@ class App extends Component {
 
   openInfo(id) { if (this.item(id)) this.setState({ dlg: 'info', infoId: id, menu: null }); }
 
+  // ---- Thumbnail: pick where it comes from (JPG beside the video / built into the file / the site's original / a frame)
+  async openThumb(id) {
+    if (!this.item(id)) return;
+    this.setState({ dlg: 'thumb', thumbId: id, thumbOpts: null, menu: null, dlgBusy: false });
+    try {
+      const r = await call('thumbOptions', { id });
+      if (this.state.dlg === 'thumb' && this.state.thumbId === id) this.setState({ thumbOpts: r });
+    } catch (e) { this.setState({ dlg: null }); this.fail(e); }
+  }
+
+  closeThumb() {
+    const id = this.state.thumbId;
+    this.setState({ dlg: null, dlgBusy: false, thumbOpts: null });
+    if (id) call('thumbDone', { id }).catch(() => {});
+  }
+
+  async useThumb(kind) {
+    const id = this.state.thumbId;
+    this.setState({ dlgBusy: true });
+    try {
+      await call('setThumb', { id, kind });
+      this.setState({ dlg: null, dlgBusy: false, thumbOpts: null });
+      this.toast('Thumbnail updated');
+    } catch (e) { this.fail(e); }
+  }
+
+  /** Open the item in the player; a bar there lets you use the paused frame as the thumbnail. */
+  pickThumbFrame(id) {
+    if (this.state.dlg === 'thumb') this.closeThumb();
+    this.play(id, true);
+    this.setState({ thumbPick: id });
+  }
+
+  async useThumbFrame() {
+    const id = this.state.thumbPick; if (!id) return;
+    if (this.video) this.video.pause();
+    const t = this.video ? this.video.currentTime : this.state.t;
+    try {
+      await call('setThumb', { id, kind: 'frame', t });
+      this.setState({ thumbPick: null });
+      this.toast('Thumbnail set from ' + fmt1(t));
+    } catch (e) { this.fail(e); }
+  }
+
   /** Everything worth knowing about an item, as plain text (for "Copy details"). */
   detailsText(it) {
     const line = (k, v) => v ? k + ': ' + v + '\n' : '';
@@ -715,8 +762,8 @@ class App extends Component {
 
   renderPasteBar() {
     const s = this.state, k = linkKind(s.paste), f = s.fetched;
-    const pasteChip = { multi: k.urls.length + ' links', playlist: 'Playlist', single: f ? 'Video' : '' }[k.kind] || '';
-    const primaryLabel = { multi: 'Queue ' + k.urls.length + ' links', playlist: 'Choose videos…', single: s.fetching ? 'Fetching…' : 'Download' }[k.kind] || 'Download';
+    const pasteChip = { multi: k.urls.length + ' links', single: f ? 'Video' : '' }[k.kind] || '';
+    const primaryLabel = { multi: 'Queue ' + k.urls.length + ' links', single: s.fetching ? 'Fetching…' : 'Download' }[k.kind] || 'Download';
     const primaryDisabled = !k.kind || (k.kind === 'single' && !f);
     const seg = (key, label) => html`<label class="seg-opt"><input type="radio" checked=${s.saveAs === key} onChange=${() => this.setDefaults({ saveAs: key })} />${label}</label>`;
     return html`
@@ -728,7 +775,7 @@ class App extends Component {
             placeholder="Paste a link, several links, or a playlist / channel…" spellcheck="false"
             style="flex:1;min-width:0;border:0;background:transparent;font:inherit;font-size:15px;color:var(--color-text);outline:none;padding:6px 0" />
           ${pasteChip && html`<span class="tag tag-accent" style="white-space:nowrap;flex:none">${pasteChip}</span>`}
-          ${k.kind === 'single' && k.inList && html`<button class="btn btn-ghost" style="font-size:13px" title="This video is part of a playlist" onClick=${() => this.openPlaylist('https://www.youtube.com/playlist?list=' + listIdOf(k.urls[0]), [])}>Whole playlist</button>`}
+          ${k.kind === 'single' && f && f.inList && html`<button class="btn btn-ghost" style="font-size:13px" title="This video is part of a playlist" onClick=${() => this.openPlaylist(f.url, [])}>Whole playlist</button>`}
           <button class="btn btn-ghost" style="font-size:13px" onClick=${() => this.setState({ dlg: 'multi', multiText: k.kind === 'multi' ? k.urls.join('\n') : '', batchFolder: s.folder })}>Multiple links</button>
           <button class="btn btn-ghost" style="font-size:13px" onClick=${() => this.setState({ optsOpen: !s.optsOpen })}>${s.optsOpen ? 'Options ▴' : 'Options ▾'}</button>
           <button class="btn btn-primary" style="height:36px;padding-inline:18px" onClick=${() => this.doPrimary()} disabled=${primaryDisabled}>${primaryLabel}</button>
@@ -881,7 +928,7 @@ class App extends Component {
   qToggle() { call(this.state.data.queuePaused ? 'queueResume' : 'queuePause').catch(e => this.fail(e)); }
 
   renderQueue() {
-    const s = this.state, d = s.data, noFailed = !d.queue.some(x => x.state === 'fail');
+    const s = this.state, d = s.data, noFailed = !d.queue.some(x => x.state === 'fail'), resumeQ = (d.settings || {}).resumeQueue !== false;
     const MAP = {
       done: ['Done', 'tag-neutral'], skip: ['Skipped', 'tag-neutral'], dl: ['Downloading', 'tag-accent'],
       wait: [d.queuePaused ? 'Paused' : 'Waiting', 'tag-outline'], fail: ['Failed', 'tag-accent'],
@@ -902,6 +949,10 @@ class App extends Component {
         </div>
       </div>
       <div style="padding:0 28px;font-size:12.5px" class="text-muted">Downloads ${s.parallel === 1 ? 'one at a time' : 'up to ' + s.parallel + ' at a time'}, each with the settings chosen when queued. Items already in the library are skipped. Keep pasting links while it runs — double-click a finished item to play it.</div>
+      <div style="padding:8px 28px 0;display:flex;align-items:center;gap:8px">
+        <label class="radio" style="font-size:13px" title="Unfinished downloads are always kept when ReelKeep closes. Ticked: they carry on by themselves when it opens again. Unticked: they wait, paused, until you press Start / Resume." onClick=${e => { e.preventDefault(); this.saveSetting({ resumeQueue: !resumeQ }); }}><span class="dot" style=${'border-radius:0;border-color:var(--color-accent);background:' + (resumeQ ? 'var(--color-accent)' : 'transparent')}></span>Carry on unfinished downloads automatically when ReelKeep opens</label>
+        <span class="text-muted" style="font-size:12px">${resumeQ ? '' : '— they\'ll wait, paused, until you press Start / Resume'}</span>
+      </div>
       <div style="flex:1;min-height:0;overflow:auto;padding:14px 28px 28px">
         <div style=${'display:grid;' + cols + ';font-size:11px;letter-spacing:.08em;padding:0 8px 6px;border-bottom:1px solid var(--color-divider)'} class="text-muted"><span>#</span><span>TITLE</span><span>SETTINGS</span><span>STATUS</span><span></span></div>
         ${d.queue.map((x, i) => {
@@ -1005,6 +1056,12 @@ class App extends Component {
               <button class="btn btn-ghost btn-icon" style="width:32px;height:32px;color:var(--color-text)" onClick=${() => this.setState({ theater: !s.theater })} title="Theater (F)">${Icon.expand()}</button>
             </div>
           </div>
+          ${s.thumbPick === it.id && html`
+            <div class="blueprint" style="flex:none;display:flex;align-items:center;gap:10px;padding:7px 12px;font-size:13px;background:var(--color-accent-100);color:var(--color-accent-800)"><${Corners} />
+              <span style="min-width:0">Thumbnail: pause on the frame you want (← / → jump 10 s, or click the timeline), then</span>
+              <button class="btn btn-primary" style="font-size:13px;margin-left:auto;flex:none" onClick=${() => this.useThumbFrame()}>Use this frame · ${fmt1(s.t)}</button>
+              <button class="btn btn-ghost" style="font-size:13px;flex:none" onClick=${() => this.setState({ thumbPick: null })}>Cancel</button>
+            </div>`}
           <div class="blueprint" style="flex:none;display:grid;grid-template-columns:76px minmax(0,1fr);font-size:11px">
             <${Corners} />
             <div style="display:flex;flex-direction:column;border-right:1px solid var(--color-divider);letter-spacing:.08em" class="text-muted">
@@ -1080,7 +1137,7 @@ class App extends Component {
                 <label class="radio" style="font-size:13px" onClick=${e => { e.preventDefault(); this.setState({ autoSkip: !s.autoSkip }); this.saveSetting({ autoSkip: !s.autoSkip }); }}><span class="dot" style=${'border-radius:0;border-color:var(--color-accent);background:' + (s.autoSkip ? 'var(--color-accent)' : 'transparent')}></span>Skip sponsor segments automatically</label>
                 <div>${sponsors.map(sp => html`<div style="display:grid;grid-template-columns:60px 60px minmax(0,1fr);padding:6px 0;border-bottom:1px solid color-mix(in srgb,var(--color-text) 7%,transparent);font-size:13px;font-variant-numeric:tabular-nums"><a onClick=${() => this.seek(Math.max(0, sp.s - 2))}>${fmt(sp.s)}</a><span>${fmt(sp.e)}</span><span>${sp.cat || 'sponsor'}</span></div>`)}
                   ${!sponsors.length && html`<div class="text-muted" style="font-size:13px">No segments for this video.</div>`}</div>
-                <div style="font-size:12px" class="text-muted">YouTube's inserted ads are never in the downloaded file. This list is from SponsorBlock (community data) and covers sponsor reads baked into the video itself.</div>`}
+                <div style="font-size:12px" class="text-muted">Ads a site inserts around a video are never in the downloaded file. This list is from SponsorBlock (community data, not available for every site) and covers sponsor reads baked into the video itself.</div>`}
               ${s.tab === 'desc' && html`<div class="selectable" style="font-size:13px;line-height:1.55;white-space:pre-wrap;word-break:break-word">${it.desc || 'No description.'}</div>`}
               ${s.tab === 'json' && html`<pre style="margin:0;font:11.5px/1.5 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all">${s.rawJson || 'Loading…'}</pre>`}
             </div>
@@ -1116,13 +1173,14 @@ class App extends Component {
       { label: 'Play', key: 'Enter', on: () => this.play(m, true), dis: n > 1 },
       { label: 'Play in mini player', on: () => this.play(m, false), dis: n > 1 },
       { label: 'Rename…', key: 'F2', on: () => this.openRename(m), sep: true, dis: n > 1 },
+      { label: 'Thumbnail…', on: () => this.openThumb(m), dis: n > 1 },
       { label: n > 1 ? 'Move ' + n + ' items to folder…' : 'Move to folder…', on: () => this.openMove(ids) },
       { label: n > 1 ? 'Save audio for ' + n + ' items' : 'Save audio', on: () => this.saveAudio(ids) },
       { label: n > 1 ? '⟳ Re-download ' + n + ' items' : '⟳ Re-download', on: () => this.redl(ids), sep: true },
       { label: '⟳ Re-download with settings…', on: () => this.openRedl(ids) },
       { label: 'Details…', key: 'Alt+Enter', on: () => this.openInfo(m), sep: true, dis: n > 1 },
       { label: 'Show in folder', on: () => this.showInFolder(m), dis: n > 1 },
-      { label: 'Open on YouTube', on: () => { this.setState({ menu: null }); const x = this.item(m); x && call('openUrl', { url: x.url }); }, dis: n > 1 },
+      { label: (() => { const x = n === 1 && this.item(m); return 'Open on ' + (x ? hostName(x.url) : 'the site'); })(), on: () => { this.setState({ menu: null }); const x = this.item(m); x && call('openUrl', { url: x.url }); }, dis: n > 1 },
       { label: n > 1 ? 'Delete ' + n + ' items' : 'Delete', key: 'Del', on: () => this.setState({ dlg: 'del', menu: null }), sep: true },
     ];
     return html`
@@ -1146,7 +1204,7 @@ class App extends Component {
         <div class="dialog blueprint" style="background:var(--color-bg);width:min(520px,100%)" onClick=${e => e.stopPropagation()}><${Corners} />
           <div class="dialog-title">Something went wrong</div>
           <pre class="selectable" style="margin:0;white-space:pre-wrap;font:12.5px/1.5 ui-monospace,Menlo,monospace;max-height:50vh;overflow:auto">${s.alert}</pre>
-          <div class="dialog-body" style="font-size:12.5px">If downloads keep failing after a YouTube change, try "Update yt-dlp" in the sidebar.</div>
+          <div class="dialog-body" style="font-size:12.5px">If downloads keep failing after a site changes something, try "Update yt-dlp" in the sidebar.</div>
           <div class="dialog-actions"><button class="btn btn-secondary" style="margin-right:auto" onClick=${() => this.copyAlert(s.alert)}>${s.alertCopied ? 'Copied ✓' : 'Copy error'}</button><button class="btn btn-primary" onClick=${() => this.setState({ alert: null })}>OK</button></div>
         </div></div>`;
 
@@ -1235,6 +1293,34 @@ class App extends Component {
             <button class="btn btn-primary" onClick=${close}>Done</button>
           </div>`, 560);
       }
+      case 'thumb': {
+        const it = this.item(s.thumbId), r = s.thumbOpts;
+        if (!it) return null;
+        const opts = r ? r.options : [];
+        return shell(html`
+          <div class="dialog-title">Thumbnail</div>
+          <div class="text-muted" style="font-size:12.5px;margin-top:-6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${it.name}</div>
+          ${!r ? html`<div class="dialog-body">Looking for thumbnails…</div>`
+            : opts.length ? html`
+              <div class="dialog-body" style="font-size:12.5px">Choose where this ${it.type === 'Audio' ? 'item' : 'video'}'s thumbnail comes from. The JPG beside the video is updated to match.</div>
+              <div style=${'display:grid;gap:12px;grid-template-columns:repeat(' + opts.length + ',minmax(0,1fr))'}>
+                ${opts.map(o => html`
+                  <div style="display:flex;flex-direction:column;gap:5px;min-width:0">
+                    <img src=${o.preview} alt="" style="width:100%;aspect-ratio:16/9;object-fit:cover;border:1px solid var(--color-divider);background:var(--screen-bg)" />
+                    <div style="font-size:13px;font-weight:600">${o.label}</div>
+                    <div class="text-muted" style="font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title=${o.note}>${o.note}</div>
+                    <button class="btn btn-secondary" style="font-size:13px" disabled=${s.dlgBusy} onClick=${() => this.useThumb(o.kind)}>Use this</button>
+                  </div>`)}
+              </div>
+              ${r.canFrame && html`<div class="dialog-body" style="font-size:12.5px">Or <a onClick=${() => this.pickThumbFrame(it.id)}>pick a frame in the player…</a></div>`}`
+            : html`<div class="dialog-body">${r.canFrame
+                ? 'There\'s no JPG beside this video, no thumbnail built into the file and no original online. Take one from the video instead: it opens in the player, pause on the frame you want and press “Use this frame”.'
+                : 'There\'s no JPG beside this item, no cover art built into the file and no original thumbnail online' + (r.isAudio ? ' – and audio has no frames to take one from.' : '. Install ffmpeg to take one from the video.')}</div>`}
+          <div class="dialog-actions">
+            <button class="btn btn-ghost" onClick=${() => this.closeThumb()}>${r && !opts.length && !r.canFrame ? 'Close' : 'Cancel'}</button>
+            ${r && !opts.length && r.canFrame && html`<button class="btn btn-primary" onClick=${() => this.pickThumbFrame(it.id)}>Pick a frame in the player</button>`}
+          </div>`, opts.length > 2 ? 640 : 520);
+      }
       case 'info': {
         const it = this.item(s.infoId);
         if (!it) return null;
@@ -1242,7 +1328,10 @@ class App extends Component {
         const sp = (it.sponsors || []).length, ch = (it.chapters || []).length;
         return shell(html`
           <div style="display:flex;gap:14px;align-items:flex-start">
-            ${it.thumb && html`<img src=${it.thumb} alt="" style="width:128px;aspect-ratio:16/9;object-fit:cover;flex:none;border:1px solid var(--color-divider)" />`}
+            <div style="flex:none;width:128px;display:flex;flex-direction:column;gap:4px">
+              ${it.thumb ? html`<img src=${it.thumb} alt="" style="width:128px;aspect-ratio:16/9;object-fit:cover;border:1px solid var(--color-divider)" />` : html`<div class="text-muted" style="width:128px;aspect-ratio:16/9;border:1px dashed var(--color-divider);display:grid;place-items:center;font-size:11px">NO THUMBNAIL</div>`}
+              <a style="font-size:12px" onClick=${() => this.openThumb(it.id)}>Change thumbnail…</a>
+            </div>
             <div style="min-width:0">
               <div class="card-kicker">${it.type === 'Audio' ? 'AUDIO' : 'VIDEO'} · DETAILS</div>
               <div class="dialog-title selectable" style="line-height:1.15;word-break:break-word">${it.name}</div>
@@ -1311,37 +1400,37 @@ class App extends Component {
       }
       case 'multi': {
         const k = linkKind(s.multiText), urls = k.urls;
-        const lists = urls.filter(u => linkKind(u).kind === 'playlist').length;
         return shell(html`
           <div class="dialog-title">Multiple links</div>
           <textarea class="input" style="min-height:170px;font-size:13px" spellcheck="false" value=${s.multiText} onInput=${e => this.setState({ multiText: e.target.value })} placeholder="One link per line, or separated by spaces / commas"></textarea>
           ${this.folderField(s.batchFolder, v => this.setState({ batchFolder: v }), { id: 'folders-multi' })}
-          <div class="dialog-body" style="font-size:12.5px">${urls.length} ${urls.length === 1 ? 'link' : 'links'}${lists ? ' (' + lists + ' playlist' + (lists > 1 ? 's' : '') + ' — you pick videos next)' : ''} — queued with the current Save-as, quality and audio format.</div>
+          <div class="dialog-body" style="font-size:12.5px">${urls.length} ${urls.length === 1 ? 'link' : 'links'} — queued with the current Save-as, quality and audio format. Playlist links are expanded into all of their videos.</div>
           <div class="dialog-actions"><button class="btn btn-ghost" onClick=${close}>Cancel</button>
             <button class="btn btn-primary" disabled=${!urls.length} onClick=${async () => {
-              const singles = urls.filter(u => linkKind(u).kind !== 'playlist'), pls = urls.filter(u => linkKind(u).kind === 'playlist');
               this.setState({ dlg: null, paste: '' });
-              if (singles.length) await this.enqueueUrls(singles, { folder: s.batchFolder }).catch(() => {});
-              if (pls.length) this.openPlaylist(pls[0], pls.slice(1), s.batchFolder);
+              await this.enqueueUrls(urls, { folder: s.batchFolder }).catch(() => {});
             }}>Add to queue</button></div>`, 520);
       }
       case 'playlist': {
         const pl = s.pl || { items: [] }, checked = pl.items.filter(p => p.checked);
         const setItems = items => this.setState({ pl: { ...pl, items } });
         const next = () => { const rest = s.pendingPlaylists; if (rest.length) this.openPlaylist(rest[0], rest.slice(1)); };
+        const closePl = () => { call('playlistClosed').catch(() => {}); close(); };
+        const pending = pl.items.filter(p => p.pending).length;
         return html`
-          <div class="dialog-backdrop" style="position:absolute" onClick=${close}>
+          <div class="dialog-backdrop" style="position:absolute" onClick=${closePl}>
             <div class="dialog blueprint" style="background:var(--color-bg);width:min(640px,100%)" onClick=${e => e.stopPropagation()}><${Corners} />
               <div><div class="card-kicker">PLAYLIST${pl.channel ? ' · ' + pl.channel.toUpperCase() : ''}</div><div class="dialog-title">${pl.loading ? 'Reading playlist…' : pl.title || 'Pick videos to download'}</div></div>
               ${pl.loading ? html`<div class="indeterminate"><div></div></div>` : html`
                 <div style="display:flex;gap:10px;font-size:12.5px"><a onClick=${() => setItems(pl.items.map(p => ({ ...p, checked: p.note !== 'Private' })))}>Select all</a><a onClick=${() => setItems(pl.items.map(p => ({ ...p, checked: false })))}>None</a><a onClick=${() => setItems(pl.items.map(p => ({ ...p, checked: !p.note })))}>Only new</a>
-                  <span class="text-muted" style="margin-left:auto">${checked.length} of ${pl.items.length} · ${fmt(checked.reduce((a, p) => a + (p.len || 0), 0))} total</span></div>
+                  ${pending > 0 && html`<span class="text-muted">· finding ${pending} title${pending === 1 ? '' : 's'}…</span>`}
+                  <span class="text-muted" style="margin-left:auto">${checked.length} of ${pl.items.length}${checked.some(p => p.len) ? ' · ' + fmt(checked.reduce((a, p) => a + (p.len || 0), 0)) + ' total' : ''}</span></div>
                 <div class="dialog-scroll" style="border-top:1px solid var(--color-divider)">
                   ${pl.items.map((p, i) => html`
                     <label style=${'display:grid;grid-template-columns:24px 34px minmax(0,1fr) auto 50px;align-items:center;padding:7px 0;border-bottom:1px solid color-mix(in srgb,var(--color-text) 7%,transparent);font-size:13px;cursor:pointer;opacity:' + (p.note === 'Private' ? 0.45 : 1)}>
                       <input type="checkbox" checked=${p.checked} disabled=${p.note === 'Private'} onChange=${() => setItems(pl.items.map((y, j) => j === i ? { ...y, checked: !y.checked } : y))} />
                       <span class="text-muted" style="font-variant-numeric:tabular-nums">${p.n}</span>
-                      <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title=${p.title}>${p.title}</span>
+                      <span class=${p.pending ? 'text-muted' : ''} style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title=${p.title}>${p.title}</span>
                       <span style="padding:0 8px">${p.note && html`<span class="tag tag-neutral" style="font-size:10px;padding:1px 6px">${p.note}</span>`}</span>
                       <span style="font-variant-numeric:tabular-nums;text-align:right">${p.len ? fmt(p.len) : '—'}</span>
                     </label>`)}
@@ -1352,11 +1441,12 @@ class App extends Component {
                   ${this.folderField(s.plFolder, v => this.setState({ plFolder: v }), { id: 'folders-pl' })}
                   ${pl.title && html`<a style="font-size:12px;align-self:flex-start" onClick=${() => this.setState({ plFolder: pl.title.replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim() })}>Use the playlist name as the folder</a>`}
                 </div>`}
-              <div class="dialog-actions"><button class="btn btn-ghost" onClick=${() => { close(); next(); }}>Cancel</button>
+              <div class="dialog-actions"><button class="btn btn-ghost" onClick=${() => { closePl(); next(); }}>Cancel</button>
                 <button class="btn btn-primary" disabled=${pl.loading || !checked.length} onClick=${async () => {
                   this.setState({ dlg: null, paste: '' });
+                  call('playlistClosed').catch(() => {});
                   try {
-                    const n = await call('enqueue', { ...this.opts(), folder: s.plFolder, items: checked.map(p => ({ url: p.url, id: p.id, title: p.title, prefix: s.plNum ? p.n + ' - ' : null })) });
+                    const n = await call('enqueue', { ...this.opts(), folder: s.plFolder, items: checked.map(p => ({ url: p.url, id: p.id, title: p.pending ? null : p.title, prefix: s.plNum ? p.n + ' - ' : null })) });
                     this.toast(n + (n === 1 ? ' video' : ' videos') + ' added to the queue');
                   } catch (e) { this.fail(e); }
                   next();
