@@ -252,6 +252,9 @@ public sealed class Bridge
                 if (dlg.ShowDialog(_owner) != DialogResult.OK) return null;
                 _engine.ChangeLibraryFolder(dlg.SelectedPath);
                 MapMediaFolder(_web, dlg.SelectedPath);
+                // The page may still hold (or have cached as failed) links into the old folder: reload it once the
+                // reply has gone back, so every thumbnail and video is fetched from the new folder.
+                _ = Task.Delay(300).ContinueWith(_ => _owner.BeginInvoke(() => { try { _web.Reload(); } catch { /* closing */ } }));
                 return dlg.SelectedPath;
             }
 
