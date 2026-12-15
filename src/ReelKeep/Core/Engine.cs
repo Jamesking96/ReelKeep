@@ -415,6 +415,45 @@ public sealed class Engine
     }
     private readonly HashSet<int> _removeAfterCancel = new();
 
+    /// <summary>Remove several jobs at once (running ones are cancelled first).</summary>
+    public void RemoveJobs(IEnumerable<int> ids)
+    {
+        foreach (var id in ids.ToList()) RemoveJob(id);
+        Changed?.Invoke();
+    }
+
+    /// <summary>
+    /// Reorder the queue: <paramref name="where"/> is "top", "up", "down" or "bottom". Several jobs move together and
+    /// keep their order. Waiting jobs start in queue order, so moving one up makes it start sooner.
+    /// </summary>
+    public void MoveJobs(IReadOnlyCollection<int> ids, string where)
+    {
+        var set = ids.ToHashSet();
+        void Swap(int i, int j) => (Queue[i], Queue[j]) = (Queue[j], Queue[i]);
+        switch (where)
+        {
+            case "top":
+            case "bottom":
+            {
+                var moving = Queue.Where(j => set.Contains(j.Id)).ToList();
+                Queue.RemoveAll(j => set.Contains(j.Id));
+                if (where == "top") Queue.InsertRange(0, moving); else Queue.AddRange(moving);
+                break;
+            }
+            case "up":
+                for (var i = 1; i < Queue.Count; i++)
+                    if (set.Contains(Queue[i].Id) && !set.Contains(Queue[i - 1].Id)) Swap(i, i - 1);
+                break;
+            case "down":
+                for (var i = Queue.Count - 2; i >= 0; i--)
+                    if (set.Contains(Queue[i].Id) && !set.Contains(Queue[i + 1].Id)) Swap(i, i + 1);
+                break;
+            default: throw new ArgumentException("Unknown move: " + where);
+        }
+        Changed?.Invoke();
+        Pump();
+    }
+
     public void ClearFinished()
     {
         Queue.RemoveAll(j => j.State is JobState.Done or JobState.Skipped);

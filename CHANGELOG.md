@@ -20,9 +20,14 @@ All notable changes to ReelKeep. Versions follow `major.minor.patch`; each one i
   and come back when ReelKeep opens; a download that was cut off starts again. A new option on the Queue page,
   *Carry on unfinished downloads automatically when ReelKeep opens*, decides whether they start by themselves (on by
   default) or wait, paused, for *Start / Resume*.
+- **Queue selection:** click, Ctrl / Shift-click or **Ctrl+A** to select queue items; **Delete** removes them.
+- **Queue right-click menu:** *Move to top*, *Move up*, *Move down*, *Move to bottom*, *Retry* (failed items) and
+  *Remove from queue*, for one item or several at once. Waiting items start in queue order, so moving one up makes it
+  start sooner; the order is kept across restarts.
 
 ### Fixed
 - Closing ReelKeep mid-download now stops yt-dlp / ffmpeg instead of leaving them running in the background.
+- After *Change folder…* the view reloads, so thumbnails and videos load from the new library folder straight away.
 
 ### Changed
 - No site is named anywhere in the code or the UI; anything site-specific comes from yt-dlp at run time.

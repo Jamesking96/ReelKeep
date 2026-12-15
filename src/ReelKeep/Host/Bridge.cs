@@ -179,7 +179,13 @@ public sealed class Bridge
             case "queuePause": _engine.PauseQueue(); return null;
             case "queueResume": _engine.ResumeQueue(); return null;
             case "queueRetry": _engine.RetryJobs(a["id"]?.GetValue<int>()); return null;
-            case "queueRemove": _engine.RemoveJob(a["id"]!.GetValue<int>()); return null;
+            case "queueRemove":
+                if (a["ids"] is JsonArray removeIds) _engine.RemoveJobs(removeIds.Select(n => n!.GetValue<int>()));
+                else _engine.RemoveJob(a["id"]!.GetValue<int>());
+                return null;
+            case "queueMove":
+                _engine.MoveJobs((a["ids"] as JsonArray ?? new JsonArray()).Select(n => n!.GetValue<int>()).ToList(), S(a, "where"));
+                return null;
             case "queueClear": _engine.ClearFinished(); return null;
 
             // ---- library operations ----

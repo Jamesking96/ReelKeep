@@ -34,6 +34,7 @@ class App extends Component {
     playerOpen: false, theater: false, tab: 'details', rawJson: null,
     clipS: null, clipE: null, clipKind: 'mp4', clipName: null, previewEnd: null,
     thumbId: null, thumbOpts: null, thumbPick: null,
+    qSel: [], qAnchor: null, qmenu: null,
     paste: '', fetched: null, fetching: false, fetchErr: null, optsOpen: false,
     saveAs: 'va', quality: 'Best', audioFmt: 'M4A', pattern: '{title}', fileName: '',
     menu: null, dlg: null, dlgBusy: false, renameVal: '', renameTarget: null, redlIds: [], keep: true,
@@ -292,7 +293,8 @@ class App extends Component {
     const tag = e.target.tagName, s = this.state;
     if (e.key === 'Escape') {
       if (s.alert) this.setState({ alert: null });
-      else if (s.dlg || s.menu) this.setState({ dlg: null, menu: null });
+      else if (s.dlg || s.menu || s.qmenu) this.setState({ dlg: null, menu: null, qmenu: null });
+      else if (s.view === 'queue' && s.qSel.length && !s.playerOpen) this.setState({ qSel: [] });
       else if (s.theater) this.setState({ theater: false });
       else if (s.playerOpen) this.setState({ playerOpen: false });
       else if (s.sel.length) this.setState({ sel: [] });
@@ -310,9 +312,11 @@ class App extends Component {
     else if (k === '[' && s.playingId) this.setState({ clipS: s.t, clipName: null, playerOpen: true });
     else if (k === ']' && s.playingId) this.setState({ clipE: s.t, clipName: null, playerOpen: true });
     else if (k === 'F2') { e.preventDefault(); const id = s.playerOpen ? s.playingId : s.sel[0]; if (id) this.openRename(id); }
+    else if (k === 'Delete' && s.view === 'queue' && !s.playerOpen) { const ids = this.qIds(); if (ids.length) this.removeJobs(ids); }
     else if (k === 'Delete' && s.sel.length && !s.playerOpen) this.setState({ dlg: 'del' });
     else if (k === 'Enter' && e.altKey) { e.preventDefault(); const id = s.playerOpen ? s.playingId : s.sel.length === 1 ? s.sel[0] : null; if (id) this.openInfo(id); }
     else if (k === 'Enter' && s.sel.length === 1 && !s.playerOpen) this.play(s.sel[0], true);
+    else if ((k === 'a' || k === 'A') && e.ctrlKey && s.view === 'queue' && !s.playerOpen) { e.preventDefault(); this.setState({ qSel: s.data.queue.map(x => x.id) }); }
     else if ((k === 'a' || k === 'A') && e.ctrlKey && !s.playerOpen) { e.preventDefault(); this.setState({ sel: this.visible().map(x => x.id) }); }
   }
 
@@ -330,6 +334,60 @@ class App extends Component {
   }
 
   ctxIds(id) { const s = this.state; return s.sel.includes(id) ? s.sel : [id]; }
+
+  // =========================================================================================
+  // Queue selection (click, Ctrl/Shift-click, Ctrl+A) and its right-click menu
+  // =========================================================================================
+  /** Selected queue jobs that still exist, in queue order. */
+  qIds() { const s = this.state; return s.data.queue.filter(x => s.qSel.includes(x.id)).map(x => x.id); }
+
+  selectJob(id, e) {
+    const s = this.state, ids = s.data.queue.map(x => x.id);
+    if (e.shiftKey && s.qAnchor != null) {
+      const a = ids.indexOf(s.qAnchor), b = ids.indexOf(id);
+      if (a >= 0 && b >= 0) return this.setState({ qSel: ids.slice(Math.min(a, b), Math.max(a, b) + 1), qmenu: null });
+    }
+    if (e.ctrlKey || e.metaKey) this.setState({ qSel: s.qSel.includes(id) ? s.qSel.filter(x => x !== id) : [...s.qSel, id], qAnchor: id, qmenu: null });
+    else this.setState({ qSel: [id], qAnchor: id, qmenu: null });
+  }
+
+  openQMenu(e, id) {
+    e.preventDefault(); e.stopPropagation();
+    const r = this.root.getBoundingClientRect();
+    const up = { menu: null, qmenu: { x: Math.min(e.clientX - r.left, r.width - 250) + 'px', y: Math.min(e.clientY - r.top, r.height - 260) + 'px' } };
+    if (!this.state.qSel.includes(id)) Object.assign(up, { qSel: [id], qAnchor: id });
+    this.setState(up);
+  }
+
+  removeJobs(ids) {
+    this.setState({ qmenu: null, qSel: [] });
+    call('queueRemove', { ids }).then(() => this.toast(ids.length === 1 ? 'Removed from the queue' : ids.length + ' items removed from the queue')).catch(e => this.fail(e));
+  }
+
+  moveJobs(ids, where) { this.setState({ qmenu: null }); call('queueMove', { ids, where }).catch(e => this.fail(e)); }
+
+  renderQMenu() {
+    const s = this.state, q = s.data.queue, ids = this.qIds(), n = ids.length;
+    if (!n) return null;
+    const first = q.findIndex(x => ids.includes(x.id)), last = q.length - 1 - [...q].reverse().findIndex(x => ids.includes(x.id));
+    const together = last - first + 1 === n; // selection is one unbroken block
+    const atTop = together && first === 0, atBottom = together && last === q.length - 1;
+    const failed = q.filter(x => ids.includes(x.id) && x.state === 'fail');
+    const many = n > 1 ? ' ' + n + ' items' : '';
+    const items = [
+      { label: 'Move to top', on: () => this.moveJobs(ids, 'top'), dis: atTop },
+      { label: 'Move up', on: () => this.moveJobs(ids, 'up'), dis: atTop },
+      { label: 'Move down', on: () => this.moveJobs(ids, 'down'), dis: atBottom },
+      { label: 'Move to bottom', on: () => this.moveJobs(ids, 'bottom'), dis: atBottom },
+      ...(failed.length ? [{ label: failed.length > 1 ? 'Retry ' + failed.length + ' failed' : 'Retry', on: () => { this.setState({ qmenu: null }); failed.forEach(x => call('queueRetry', { id: x.id }).catch(() => {})); }, sep: true }] : []),
+      { label: 'Remove from queue' + many, key: 'Del', on: () => this.removeJobs(ids), sep: true },
+    ];
+    return html`
+      <div class="blueprint elev-lg" onClick=${e => e.stopPropagation()} style=${'position:absolute;left:' + s.qmenu.x + ';top:' + s.qmenu.y + ';width:240px;background:var(--color-bg);padding:4px 0;z-index:20;display:flex;flex-direction:column;font-size:13px'}>
+        <${Corners} />
+        ${items.map(o => html`<div class=${'menu-item' + (o.dis ? ' disabled' : '')} onClick=${() => !o.dis && o.on()} style=${'border-top:' + (o.sep ? '1px solid var(--color-divider)' : 'none')}>${o.label}<span class="text-muted" style="margin-left:auto">${o.key || ''}</span></div>`)}
+      </div>`;
+  }
 
   openMenu(e, id) {
     e.preventDefault(); e.stopPropagation();
@@ -666,7 +724,7 @@ class App extends Component {
     const needFfmpeg = s.loaded && tools.ready && !tools.ffmpeg && !s.skippedSetup;
 
     return html`
-      <div ref=${el => { this.root = el; }} onClick=${() => s.menu && this.setState({ menu: null })}
+      <div ref=${el => { this.root = el; }} onClick=${() => (s.menu || s.qmenu) && this.setState({ menu: null, qmenu: null })}
         style="position:relative;height:100vh;min-height:620px;min-width:900px;display:grid;grid-template-columns:clamp(170px,18vw,212px) minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto;background:var(--color-bg);overflow:hidden">
         ${this.renderSidebar()}
         <div style="min-height:0;display:flex;flex-direction:column;position:relative">
@@ -690,6 +748,7 @@ class App extends Component {
         <audio ref=${el => { this.audioEl = el; }} preload="auto" style="display:none"></audio>
 
         ${s.menu && this.renderMenu()}
+        ${s.qmenu && this.renderQMenu()}
         ${s.toast && !(s.toastVideo && s.playerOpen) && html`
           <div class="blueprint elev-md" style="position:absolute;left:50%;bottom:84px;transform:translateX(-50%);background:var(--screen-bg);color:var(--screen-fg);padding:8px 16px;font-size:13px;z-index:30;pointer-events:none;max-width:70%;text-align:center"><${Corners} />${s.toast}</div>`}
         ${s.task && html`
@@ -712,7 +771,7 @@ class App extends Component {
     const qLeft = d.queue.filter(x => x.state === 'wait' || x.state === 'dl').length;
     const clips = this.lib.reduce((n, x) => n + x.files.filter(f => f.role === 'clip').length, 0);
     const nav = (v, label, icon, count) => html`
-      <div class=${'nav-item' + (s.view === v && !s.playerOpen ? ' on' : '')} onClick=${() => this.setState({ view: v, playerOpen: false, sel: [], menu: null })}>
+      <div class=${'nav-item' + (s.view === v && !s.playerOpen ? ' on' : '')} onClick=${() => this.setState({ view: v, playerOpen: false, sel: [], menu: null, qSel: [], qmenu: null })}>
         ${icon}${label}<span style="margin-left:auto;font-size:12px;font-weight:400">${count}</span></div>`;
     return html`
       <div style="grid-row:1 / 3;border-right:1px solid var(--color-divider);display:flex;flex-direction:column;padding:16px 12px 12px;gap:2px;min-height:0">
@@ -948,7 +1007,7 @@ class App extends Component {
           <button class="btn btn-secondary" onClick=${() => call('queueClear')}>Clear finished</button>
         </div>
       </div>
-      <div style="padding:0 28px;font-size:12.5px" class="text-muted">Downloads ${s.parallel === 1 ? 'one at a time' : 'up to ' + s.parallel + ' at a time'}, each with the settings chosen when queued. Items already in the library are skipped. Keep pasting links while it runs — double-click a finished item to play it.</div>
+      <div style="padding:0 28px;font-size:12.5px" class="text-muted">Downloads ${s.parallel === 1 ? 'one at a time' : 'up to ' + s.parallel + ' at a time'}, each with the settings chosen when queued. Items already in the library are skipped. Keep pasting links while it runs — double-click a finished item to play it. Click to select (Ctrl+A for all), right-click to move up or remove.</div>
       <div style="padding:8px 28px 0;display:flex;align-items:center;gap:8px">
         <label class="radio" style="font-size:13px" title="Unfinished downloads are always kept when ReelKeep closes. Ticked: they carry on by themselves when it opens again. Unticked: they wait, paused, until you press Start / Resume." onClick=${e => { e.preventDefault(); this.saveSetting({ resumeQueue: !resumeQ }); }}><span class="dot" style=${'border-radius:0;border-color:var(--color-accent);background:' + (resumeQ ? 'var(--color-accent)' : 'transparent')}></span>Carry on unfinished downloads automatically when ReelKeep opens</label>
         <span class="text-muted" style="font-size:12px">${resumeQ ? '' : '— they\'ll wait, paused, until you press Start / Resume'}</span>
@@ -959,7 +1018,7 @@ class App extends Component {
           const [label, cls] = MAP[x.state] || MAP.wait;
           const playable = x.resultId && this.item(x.resultId);
           return html`
-            <div class="qrow" onDblClick=${() => playable && this.play(x.resultId, true)} style=${'display:grid;' + cols + ';align-items:center;padding:10px 8px;font-size:13px;border-bottom:1px solid color-mix(in srgb,var(--color-text) 7%,transparent)'}>
+            <div class=${'qrow' + (s.qSel.includes(x.id) ? ' sel' : '')} onClick=${e => { e.stopPropagation(); this.selectJob(x.id, e); }} onContextMenu=${e => this.openQMenu(e, x.id)} onDblClick=${() => playable && this.play(x.resultId, true)} style=${'display:grid;' + cols + ';align-items:center;padding:10px 8px;font-size:13px;border-bottom:1px solid color-mix(in srgb,var(--color-text) 7%,transparent)'}>
               <span class="text-muted" style="font-variant-numeric:tabular-nums">${i + 1}</span>
               <span style="font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-right:12px" title=${x.title}>${x.title}</span>
               <span class="text-muted" style="font-size:12px">${x.opts}${x.folder ? html`<br />${Icon.folder(11)} ${x.folder.replace(/\\/g, ' › ')}` : ''}</span>
@@ -973,7 +1032,7 @@ class App extends Component {
                 ${x.state === 'fail' && html`<button class="btn btn-ghost" style="font-size:12px" onClick=${() => this.openJobError(x.id)}>Error</button>`}
                 ${x.state === 'fail' && html`<button class="btn btn-ghost" style="font-size:12px" onClick=${() => call('queueRetry', { id: x.id })}>Retry</button>`}
                 ${playable && html`<button class="btn btn-ghost" style="font-size:12px" onClick=${() => this.play(x.resultId, true)}>Play</button>`}
-                <button class="btn btn-ghost btn-icon" title=${x.state === 'dl' ? 'Cancel and remove' : 'Remove'} style="width:28px;height:28px;color:var(--color-text)" onClick=${() => call('queueRemove', { id: x.id })}>${Icon.x()}</button>
+                <button class="btn btn-ghost btn-icon" title=${x.state === 'dl' ? 'Cancel and remove' : 'Remove'} style="width:28px;height:28px;color:var(--color-text)" onClick=${e => { e.stopPropagation(); call('queueRemove', { id: x.id }); }}>${Icon.x()}</button>
               </div>
             </div>`;
         })}
